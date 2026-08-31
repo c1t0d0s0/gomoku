@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>五目並べ</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="game-container">
+  <h1>五目並べ</h1>
+
+  <div class="controls">
+    <label for="difficulty">難易度</label>
+    <select id="difficulty">
+      <option value="easy">初級</option>
+      <option value="medium" selected>中級</option>
+      <option value="hard">上級</option>
+    </select>
+    <label for="playerColor">あなたの石</label>
+    <select id="playerColor">
+      <option value="black" selected>黒（先手）</option>
+      <option value="white">白（後手）</option>
+    </select>
+    <button id="newGameBtn">新しいゲーム</button>
+  </div>
+
+  <div id="status" class="status">あなたの番です（黒）</div>
+
+  <div class="board-wrapper">
+    <canvas id="board"></canvas>
+    <canvas id="confetti"></canvas>
+  </div>
+</div>
+
+<script src="script.js"></script>
+</body>
+</html>
