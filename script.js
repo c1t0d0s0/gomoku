@@ -20,6 +20,7 @@
   let currentPlayer = BLACK;
   let gameOver = false;
   let aiThinking = false;
+  let gameSessionId = 0;
   let cellSize = 0;
   let padding = 0;
   let dpr = 1;
@@ -531,6 +532,896 @@
     return best;
   }
 
+  // ---------- Semi-Pro AI Engine ----------
+  // Uses full-board gap-aware pattern evaluation (broken fours, broken open
+  // threes, combo threats), Zobrist transposition table, VCF (Victory by
+  // Continuous Fours) offensive & defensive search, and iterative-deepening
+  // alpha-beta search with cooperative main-thread yielding.
+  const SP_WIN_SCORE = 50000000;
+  const SP_MATE_THRESHOLD = 40000000;
+  const SP_TT_SIZE = 1 << 17;
+  const SP_TT_MASK = SP_TT_SIZE - 1;
+  const SP_TT_EXACT = 1;
+  const SP_TT_LOWER = 2;
+  const SP_TT_UPPER = 3;
+
+  // Precompute all 72 lines of length >= 5 on the 15x15 board
+  const ALL_LINES = (() => {
+    const lines = [];
+    // Horizontal
+    for (let y = 0; y < BOARD_SIZE; y++) {
+      const line = [];
+      for (let x = 0; x < BOARD_SIZE; x++) line.push({ x, y });
+      lines.push(line);
+    }
+    // Vertical
+    for (let x = 0; x < BOARD_SIZE; x++) {
+      const line = [];
+      for (let y = 0; y < BOARD_SIZE; y++) line.push({ x, y });
+      lines.push(line);
+    }
+    // Main diagonals (dx = 1, dy = 1)
+    for (let y0 = 0; y0 <= BOARD_SIZE - 5; y0++) {
+      const line = [];
+      for (let x = 0, y = y0; x < BOARD_SIZE && y < BOARD_SIZE; x++, y++) line.push({ x, y });
+      lines.push(line);
+    }
+    for (let x0 = 1; x0 <= BOARD_SIZE - 5; x0++) {
+      const line = [];
+      for (let x = x0, y = 0; x < BOARD_SIZE && y < BOARD_SIZE; x++, y++) line.push({ x, y });
+      lines.push(line);
+    }
+    // Anti-diagonals (dx = 1, dy = -1)
+    for (let y0 = 4; y0 < BOARD_SIZE; y0++) {
+      const line = [];
+      for (let x = 0, y = y0; x < BOARD_SIZE && y >= 0; x++, y--) line.push({ x, y });
+      lines.push(line);
+    }
+    for (let x0 = 1; x0 <= BOARD_SIZE - 5; x0++) {
+      const line = [];
+      for (let x = x0, y = BOARD_SIZE - 1; x < BOARD_SIZE && y >= 0; x++, y--) line.push({ x, y });
+      lines.push(line);
+    }
+    return lines;
+  })();
+
+  // Deterministic Zobrist hashing tables (two 32-bit halves per cell & color)
+  const ZOBRIST_LO = new Uint32Array(BOARD_SIZE * BOARD_SIZE * 2);
+  const ZOBRIST_HI = new Uint32Array(BOARD_SIZE * BOARD_SIZE * 2);
+  (() => {
+    let seed = 0x9e3779b9;
+    function nextRand() {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      return seed >>> 0;
+    }
+    for (let i = 0; i < ZOBRIST_LO.length; i++) {
+      ZOBRIST_LO[i] = nextRand();
+      ZOBRIST_HI[i] = nextRand();
+    }
+  })();
+
+  const spTtKeyHi = new Uint32Array(SP_TT_SIZE);
+  const spTtDepth = new Int8Array(SP_TT_SIZE);
+  const spTtFlag = new Uint8Array(SP_TT_SIZE);
+  const spTtScore = new Int32Array(SP_TT_SIZE);
+  const spTtMove = new Int16Array(SP_TT_SIZE);
+
+  // Reusable scratch buffer for segment scanning (zero allocation in hot loops)
+  const segBits = new Uint8Array(BOARD_SIZE);
+  const segCoordsX = new Int8Array(BOARD_SIZE);
+  const segCoordsY = new Int8Array(BOARD_SIZE);
+
+  function yieldToMain() {
+    if (typeof window !== 'undefined' && 'scheduler' in window && 'yield' in window.scheduler) {
+      return window.scheduler.yield();
+    }
+    return new Promise(resolve => setTimeout(resolve, 0));
+  }
+
+  function computeBoardHash() {
+    let lo = 0, hi = 0;
+    for (let y = 0; y < BOARD_SIZE; y++) {
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        const c = board[y][x];
+        if (c !== EMPTY) {
+          const idx = (y * BOARD_SIZE + x) * 2 + (c - 1);
+          lo = (lo ^ ZOBRIST_LO[idx]) >>> 0;
+          hi = (hi ^ ZOBRIST_HI[idx]) >>> 0;
+        }
+      }
+    }
+    return { lo, hi };
+  }
+
+  // Check whether filling `emptyIdx` in `segBits[0..segLen-1]` creates a
+  // valid 5-in-a-row (exact 5 for Black, >= 5 for White).
+  function isValidFiveInSeg(segLen, emptyIdx, color) {
+    let run = 1;
+    for (let k = emptyIdx - 1; k >= 0 && segBits[k] === 1; k--) run++;
+    for (let k = emptyIdx + 1; k < segLen && segBits[k] === 1; k++) run++;
+    return color === BLACK ? run === 5 : run >= 5;
+  }
+
+  // Accumulate pattern counts for `color` over a single opponent-free segment
+  // stored in `segBits[0..segLen-1]`.
+  function scoreSegment(segLen, color, stats) {
+    if (segLen < 5) return;
+
+    // 1. Check for existing FIVE
+    let run = 0;
+    for (let i = 0; i < segLen; i++) {
+      if (segBits[i] === 1) {
+        run++;
+      } else {
+        if (run >= 5 && (color === WHITE || run === 5)) stats.fives++;
+        run = 0;
+      }
+    }
+    if (run >= 5 && (color === WHITE || run === 5)) stats.fives++;
+    if (stats.fives > 0) return;
+
+    // 2. Check all 5-windows for FOURS (distinct winning squares)
+    let winMask = 0;
+    for (let i = 0; i <= segLen - 5; i++) {
+      const s = segBits[i] + segBits[i + 1] + segBits[i + 2] + segBits[i + 3] + segBits[i + 4];
+      if (s === 4) {
+        let e = i;
+        if (segBits[i] === 0) e = i;
+        else if (segBits[i + 1] === 0) e = i + 1;
+        else if (segBits[i + 2] === 0) e = i + 2;
+        else if (segBits[i + 3] === 0) e = i + 3;
+        else e = i + 4;
+
+        if (color === WHITE || isValidFiveInSeg(segLen, e, BLACK)) {
+          winMask |= (1 << e);
+        }
+      }
+    }
+    if (winMask !== 0) {
+      let winCount = 0;
+      let m = winMask;
+      while (m) {
+        m &= m - 1;
+        winCount++;
+      }
+      if (winCount >= 2) stats.openFours++;
+      else stats.rushFours++;
+      return;
+    }
+
+    // 3. Check 6-windows for OPEN_THREE (consecutive & broken)
+    let usedMask = 0;
+    for (let i = 0; i <= segLen - 6; i++) {
+      const w6 =
+        (segBits[i] << 5) |
+        (segBits[i + 1] << 4) |
+        (segBits[i + 2] << 3) |
+        (segBits[i + 3] << 2) |
+        (segBits[i + 4] << 1) |
+        segBits[i + 5];
+      if (w6 === 28 || w6 === 14 || w6 === 22 || w6 === 26) {
+        // Avoid double-counting 0011100 (001110 at i and 011100 at i+1)
+        if (w6 === 14 && i + 6 < segLen && segBits[i + 6] === 0) continue;
+        stats.openThrees++;
+        usedMask |= (0x3f << i);
+      }
+    }
+
+    // 4. Check 5-windows for SLEEP_THREE
+    for (let i = 0; i <= segLen - 5; i++) {
+      if ((usedMask & (0x1f << i)) !== 0) continue;
+      const s = segBits[i] + segBits[i + 1] + segBits[i + 2] + segBits[i + 3] + segBits[i + 4];
+      if (s === 3) {
+        stats.sleepThrees++;
+        usedMask |= (0x1f << i);
+      }
+    }
+
+    // 5. Check 6-windows for OPEN_TWO
+    for (let i = 0; i <= segLen - 6; i++) {
+      if ((usedMask & (0x3f << i)) !== 0) continue;
+      const w6 =
+        (segBits[i] << 5) |
+        (segBits[i + 1] << 4) |
+        (segBits[i + 2] << 3) |
+        (segBits[i + 3] << 2) |
+        (segBits[i + 4] << 1) |
+        segBits[i + 5];
+      if (w6 === 12 || w6 === 10 || w6 === 20 || w6 === 18) {
+        if (w6 === 10 && i + 6 < segLen && segBits[i + 6] === 0) continue;
+        stats.openTwos++;
+        usedMask |= (0x3f << i);
+      }
+    }
+
+    // 6. Check 5-windows for SLEEP_TWO
+    for (let i = 0; i <= segLen - 5; i++) {
+      if ((usedMask & (0x1f << i)) !== 0) continue;
+      const s = segBits[i] + segBits[i + 1] + segBits[i + 2] + segBits[i + 3] + segBits[i + 4];
+      if (s === 2) {
+        stats.sleepTwos++;
+        usedMask |= (0x1f << i);
+      }
+    }
+  }
+
+  function collectColorStats(color) {
+    const opp = color === BLACK ? WHITE : BLACK;
+    const stats = {
+      fives: 0,
+      openFours: 0,
+      rushFours: 0,
+      openThrees: 0,
+      sleepThrees: 0,
+      openTwos: 0,
+      sleepTwos: 0,
+    };
+
+    for (let l = 0; l < ALL_LINES.length; l++) {
+      const line = ALL_LINES[l];
+      let segLen = 0;
+      for (let i = 0; i < line.length; i++) {
+        const c = board[line[i].y][line[i].x];
+        if (c === opp) {
+          if (segLen >= 5) scoreSegment(segLen, color, stats);
+          segLen = 0;
+        } else {
+          segBits[segLen++] = c === color ? 1 : 0;
+        }
+      }
+      if (segLen >= 5) scoreSegment(segLen, color, stats);
+    }
+    return stats;
+  }
+
+  // Full-board static evaluation from `sideToMove`'s perspective,
+  // heavily incorporating tempo (immediate 4s and open 3s).
+  function evaluateBoardSemiPro(sideToMove) {
+    const opp = sideToMove === BLACK ? WHITE : BLACK;
+    const me = collectColorStats(sideToMove);
+    const op = collectColorStats(opp);
+
+    if (me.fives > 0) return SP_WIN_SCORE;
+    if (op.fives > 0) return -SP_WIN_SCORE;
+
+    // If side to move already has any four, it wins on this turn
+    if (me.openFours > 0 || me.rushFours > 0) return 5000000;
+
+    // Opponent has an unstoppable double/open four
+    if (op.openFours > 0 || op.rushFours >= 2) return -4000000;
+
+    // Opponent has a single rush four -> sideToMove must block
+    if (op.rushFours === 1) {
+      let pen = -35000;
+      if (op.openThrees >= 1) pen -= 120000; // opponent has four-three threat
+      return pen + shapeScore(me) - shapeScore(op);
+    }
+
+    // No fours on either side; sideToMove with an open three creates an unstoppable open four
+    if (me.openThrees >= 1) return 300000 + me.openThrees * 50000 + shapeScore(me) - shapeScore(op);
+
+    // Opponent has double open three
+    if (op.openThrees >= 2) return -250000 + shapeScore(me) - shapeScore(op);
+
+    // Opponent has a single open three
+    if (op.openThrees === 1) return -45000 + shapeScore(me) - shapeScore(op);
+
+    return Math.round(shapeScore(me) * 1.15) - shapeScore(op);
+  }
+
+  function shapeScore(s) {
+    let score =
+      s.openFours * 100000 +
+      s.rushFours * 15000 +
+      s.openThrees * 8000 +
+      s.sleepThrees * 1000 +
+      s.openTwos * 600 +
+      s.sleepTwos * 80;
+    if (s.rushFours >= 1 && s.openThrees >= 1) score += 120000;
+    if (s.openThrees >= 2) score += 80000;
+    if (s.openTwos >= 2) score += 450;
+    return score;
+  }
+
+  // Fast 4-direction tactical evaluator for placing `color` at empty cell (x, y).
+  // Used for move ordering, threat detection, and pruning.
+  function evaluatePointSemiPro(x, y, color) {
+    const opp = color === BLACK ? WHITE : BLACK;
+    board[y][x] = color;
+
+    let fives = 0;
+    let openFours = 0;
+    let rushFours = 0;
+    let openThrees = 0;
+    let sleepThrees = 0;
+    let openTwos = 0;
+    let sleepTwos = 0;
+
+    for (let d = 0; d < 4; d++) {
+      const dx = DIRECTIONS[d].dx;
+      const dy = DIRECTIONS[d].dy;
+
+      // Walk backwards up to 4 cells until wall or opponent
+      let startOff = 0;
+      for (let k = 1; k <= 4; k++) {
+        const nx = x - dx * k;
+        const ny = y - dy * k;
+        if (!inBounds(nx, ny) || board[ny][nx] === opp) break;
+        startOff = -k;
+      }
+
+      // Build segment from startOff up to +4
+      let segLen = 0;
+      let centerIdx = -startOff;
+      for (let k = startOff; k <= 4; k++) {
+        const nx = x + dx * k;
+        const ny = y + dy * k;
+        if (!inBounds(nx, ny) || board[ny][nx] === opp) break;
+        segBits[segLen++] = board[ny][nx] === color ? 1 : 0;
+      }
+
+      if (segLen < 5) continue;
+
+      // Check consecutive run through centerIdx
+      let run = 1;
+      for (let k = centerIdx - 1; k >= 0 && segBits[k] === 1; k--) run++;
+      for (let k = centerIdx + 1; k < segLen && segBits[k] === 1; k++) run++;
+      if (run >= 5 && (color === WHITE || run === 5)) {
+        fives++;
+        continue;
+      }
+
+      // Check 5-windows containing centerIdx for FOURS
+      let winMask = 0;
+      const iMin5 = Math.max(0, centerIdx - 4);
+      const iMax5 = Math.min(segLen - 5, centerIdx);
+      for (let i = iMin5; i <= iMax5; i++) {
+        const s = segBits[i] + segBits[i + 1] + segBits[i + 2] + segBits[i + 3] + segBits[i + 4];
+        if (s === 4) {
+          let e = i;
+          if (segBits[i] === 0) e = i;
+          else if (segBits[i + 1] === 0) e = i + 1;
+          else if (segBits[i + 2] === 0) e = i + 2;
+          else if (segBits[i + 3] === 0) e = i + 3;
+          else e = i + 4;
+
+          if (color === WHITE || isValidFiveInSeg(segLen, e, BLACK)) {
+            winMask |= (1 << e);
+          }
+        }
+      }
+      if (winMask !== 0) {
+        let winCount = 0;
+        let m = winMask;
+        while (m) {
+          m &= m - 1;
+          winCount++;
+        }
+        if (winCount >= 2) openFours++;
+        else rushFours++;
+        continue;
+      }
+
+      // Check 6-windows containing centerIdx for OPEN_THREE
+      let foundOpenThree = false;
+      const iMin6 = Math.max(0, centerIdx - 5);
+      const iMax6 = Math.min(segLen - 6, centerIdx);
+      for (let i = iMin6; i <= iMax6; i++) {
+        const w6 =
+          (segBits[i] << 5) |
+          (segBits[i + 1] << 4) |
+          (segBits[i + 2] << 3) |
+          (segBits[i + 3] << 2) |
+          (segBits[i + 4] << 1) |
+          segBits[i + 5];
+        if (w6 === 28 || w6 === 14 || w6 === 22 || w6 === 26) {
+          foundOpenThree = true;
+          break;
+        }
+      }
+      if (foundOpenThree) {
+        openThrees++;
+        continue;
+      }
+
+      // Check 5-windows for SLEEP_THREE
+      let foundSleepThree = false;
+      for (let i = iMin5; i <= iMax5; i++) {
+        const s = segBits[i] + segBits[i + 1] + segBits[i + 2] + segBits[i + 3] + segBits[i + 4];
+        if (s === 3) {
+          foundSleepThree = true;
+          break;
+        }
+      }
+      if (foundSleepThree) {
+        sleepThrees++;
+        continue;
+      }
+
+      // Check 6-windows for OPEN_TWO
+      let foundOpenTwo = false;
+      for (let i = iMin6; i <= iMax6; i++) {
+        const w6 =
+          (segBits[i] << 5) |
+          (segBits[i + 1] << 4) |
+          (segBits[i + 2] << 3) |
+          (segBits[i + 3] << 2) |
+          (segBits[i + 4] << 1) |
+          segBits[i + 5];
+        if (w6 === 12 || w6 === 10 || w6 === 20 || w6 === 18) {
+          foundOpenTwo = true;
+          break;
+        }
+      }
+      if (foundOpenTwo) {
+        openTwos++;
+        continue;
+      }
+
+      // Check 5-windows for SLEEP_TWO
+      for (let i = iMin5; i <= iMax5; i++) {
+        const s = segBits[i] + segBits[i + 1] + segBits[i + 2] + segBits[i + 3] + segBits[i + 4];
+        if (s === 2) {
+          sleepTwos++;
+          break;
+        }
+      }
+    }
+
+    board[y][x] = EMPTY;
+
+    let score = 0;
+    if (fives > 0) score += 1000000;
+    else if (openFours > 0 || rushFours >= 2) score += 120000;
+    else if (rushFours >= 1 && openThrees >= 1) score += 95000;
+    else if (openThrees >= 2) score += 70000;
+    else {
+      score +=
+        rushFours * 14000 +
+        openThrees * 9000 +
+        sleepThrees * 1200 +
+        openTwos * 650 +
+        sleepTwos * 90;
+      if (openTwos >= 2) score += 500;
+    }
+
+    return { score, fives, openFours, rushFours, openThrees };
+  }
+
+  // Given that `color` was just placed at (x, y), return all distinct empty
+  // squares within ±4 along the 4 axes where `color` could immediately win.
+  function findFourWinSquaresAt(x, y, color) {
+    const opp = color === BLACK ? WHITE : BLACK;
+    const wins = [];
+    const seen = new Set();
+
+    for (let d = 0; d < 4; d++) {
+      const dx = DIRECTIONS[d].dx;
+      const dy = DIRECTIONS[d].dy;
+
+      let startOff = 0;
+      for (let k = 1; k <= 4; k++) {
+        const nx = x - dx * k;
+        const ny = y - dy * k;
+        if (!inBounds(nx, ny) || board[ny][nx] === opp) break;
+        startOff = -k;
+      }
+
+      let segLen = 0;
+      let centerIdx = -startOff;
+      for (let k = startOff; k <= 4; k++) {
+        const nx = x + dx * k;
+        const ny = y + dy * k;
+        if (!inBounds(nx, ny) || board[ny][nx] === opp) break;
+        segBits[segLen] = board[ny][nx] === color ? 1 : 0;
+        segCoordsX[segLen] = nx;
+        segCoordsY[segLen] = ny;
+        segLen++;
+      }
+
+      if (segLen < 5) continue;
+
+      const iMin5 = Math.max(0, centerIdx - 4);
+      const iMax5 = Math.min(segLen - 5, centerIdx);
+      for (let i = iMin5; i <= iMax5; i++) {
+        const s = segBits[i] + segBits[i + 1] + segBits[i + 2] + segBits[i + 3] + segBits[i + 4];
+        if (s === 4) {
+          let e = i;
+          if (segBits[i] === 0) e = i;
+          else if (segBits[i + 1] === 0) e = i + 1;
+          else if (segBits[i + 2] === 0) e = i + 2;
+          else if (segBits[i + 3] === 0) e = i + 3;
+          else e = i + 4;
+
+          if (color === WHITE || isValidFiveInSeg(segLen, e, BLACK)) {
+            const wx = segCoordsX[e];
+            const wy = segCoordsY[e];
+            const key = wy * BOARD_SIZE + wx;
+            if (!seen.has(key)) {
+              seen.add(key);
+              wins.push({ x: wx, y: wy });
+            }
+          }
+        }
+      }
+    }
+    return wins;
+  }
+
+  // VCF (Victory by Continuous Fours / 四追い) solver.
+  // Returns { x, y } of the winning first move for `attacker`, or null.
+  function searchVCF(attacker, maxDepth, maxNodes) {
+    const state = { nodes: 0, maxNodes };
+    return vcfNode(attacker, maxDepth, state, null);
+  }
+
+  function vcfNode(attacker, depth, state, forcedMove) {
+    if (depth <= 0 || state.nodes >= state.maxNodes) return null;
+    state.nodes++;
+
+    const defender = attacker === BLACK ? WHITE : BLACK;
+    const candidates = forcedMove ? [forcedMove] : getLegalMoves(attacker);
+
+    const fourMoves = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const m = candidates[i];
+      if (board[m.y][m.x] !== EMPTY) continue;
+      if (attacker === BLACK && forcedMove && getForbiddenReason(m.x, m.y, BLACK)) continue;
+
+      const ev = evaluatePointSemiPro(m.x, m.y, attacker);
+      if (ev.fives > 0) return m;
+      if (ev.openFours > 0 || ev.rushFours >= 2) return m;
+      if (ev.rushFours > 0) {
+        fourMoves.push({ x: m.x, y: m.y, score: ev.score });
+      }
+    }
+
+    if (fourMoves.length === 0) return null;
+    fourMoves.sort((a, b) => b.score - a.score);
+
+    for (let i = 0; i < fourMoves.length; i++) {
+      if (state.nodes >= state.maxNodes) return null;
+      const m = fourMoves[i];
+      board[m.y][m.x] = attacker;
+
+      const winSquares = findFourWinSquaresAt(m.x, m.y, attacker);
+      if (winSquares.length >= 2) {
+        board[m.y][m.x] = EMPTY;
+        return m;
+      }
+
+      if (winSquares.length === 1) {
+        const def = winSquares[0];
+        // If defender is Black and the only blocking square is forbidden, attacker wins!
+        if (defender === BLACK && getForbiddenReason(def.x, def.y, BLACK)) {
+          board[m.y][m.x] = EMPTY;
+          return m;
+        }
+
+        board[def.y][def.x] = defender;
+        // If defender's forced block wins immediately, this branch fails
+        if (!checkWin(def.x, def.y, defender)) {
+          // Check if defender's block created a counter-four
+          const counterWins = findFourWinSquaresAt(def.x, def.y, defender);
+          if (counterWins.length === 0) {
+            const sub = vcfNode(attacker, depth - 1, state, null);
+            if (sub) {
+              board[def.y][def.x] = EMPTY;
+              board[m.y][m.x] = EMPTY;
+              return m;
+            }
+          } else if (counterWins.length === 1) {
+            // Attacker must block defender's counter-four AND keep forcing
+            const sub = vcfNode(attacker, depth - 1, state, counterWins[0]);
+            if (sub) {
+              board[def.y][def.x] = EMPTY;
+              board[m.y][m.x] = EMPTY;
+              return m;
+            }
+          }
+        }
+        board[def.y][def.x] = EMPTY;
+      }
+
+      board[m.y][m.x] = EMPTY;
+    }
+
+    return null;
+  }
+
+  // Generate ordered candidate moves for alpha-beta at `color`'s turn.
+  function generateOrderedMoves(color, limit, ttMoveCode) {
+    const opp = color === BLACK ? WHITE : BLACK;
+    const legal = getLegalMoves(color);
+
+    const winMoves = [];
+    const blockFiveMoves = [];
+    const scored = [];
+
+    for (let i = 0; i < legal.length; i++) {
+      const m = legal[i];
+      const atk = evaluatePointSemiPro(m.x, m.y, color);
+      if (atk.fives > 0) {
+        winMoves.push(m);
+        continue;
+      }
+      const def = evaluatePointSemiPro(m.x, m.y, opp);
+      if (def.fives > 0) {
+        blockFiveMoves.push({ x: m.x, y: m.y, score: atk.score + def.score });
+      }
+
+      const code = m.y * BOARD_SIZE + m.x;
+      const centerBonus = 7 - Math.max(Math.abs(m.x - 7), Math.abs(m.y - 7));
+      let priority = atk.score + Math.round(def.score * 0.95) + centerBonus;
+      if (code === ttMoveCode) priority += 2000000;
+
+      scored.push({ x: m.x, y: m.y, score: priority });
+    }
+
+    if (winMoves.length > 0) return winMoves;
+    if (blockFiveMoves.length > 0) {
+      blockFiveMoves.sort((a, b) => b.score - a.score);
+      return blockFiveMoves;
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return scored.length > limit ? scored.slice(0, limit) : scored;
+  }
+
+  function alphaBetaSemiPro(depth, ply, alpha, beta, sideToMove, hashLo, hashHi, state) {
+    if (state.aborted) return 0;
+    state.nodes++;
+    if ((state.nodes & 511) === 0 && performance.now() >= state.hardDeadline) {
+      state.aborted = true;
+      return 0;
+    }
+
+    const alphaOrig = alpha;
+    const ttIdx = (hashLo ^ (sideToMove === BLACK ? 0x5a5a5a5a : 0xa5a5a5a5)) & SP_TT_MASK;
+    let ttMoveCode = -1;
+
+    if (spTtFlag[ttIdx] !== 0 && spTtKeyHi[ttIdx] === hashHi) {
+      ttMoveCode = spTtMove[ttIdx];
+      if (spTtDepth[ttIdx] >= depth) {
+        let ttVal = spTtScore[ttIdx];
+        if (ttVal > SP_MATE_THRESHOLD) ttVal -= ply;
+        else if (ttVal < -SP_MATE_THRESHOLD) ttVal += ply;
+
+        if (spTtFlag[ttIdx] === SP_TT_EXACT) return ttVal;
+        if (spTtFlag[ttIdx] === SP_TT_LOWER && ttVal > alpha) alpha = ttVal;
+        else if (spTtFlag[ttIdx] === SP_TT_UPPER && ttVal < beta) beta = ttVal;
+        if (alpha >= beta) return ttVal;
+      }
+    }
+
+    if (depth <= 0) {
+      return evaluateBoardSemiPro(sideToMove);
+    }
+
+    const opp = sideToMove === BLACK ? WHITE : BLACK;
+    const branchLimit = depth >= 4 ? 12 : depth >= 2 ? 10 : 8;
+    const moves = generateOrderedMoves(sideToMove, branchLimit, ttMoveCode);
+
+    if (moves.length === 0) {
+      return 0;
+    }
+
+    let bestScore = -SP_WIN_SCORE * 2;
+    let bestMoveCode = -1;
+
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
+      const cellIdx = m.y * BOARD_SIZE + m.x;
+      const zIdx = cellIdx * 2 + (sideToMove - 1);
+
+      board[m.y][m.x] = sideToMove;
+      let score;
+      if (checkWin(m.x, m.y, sideToMove)) {
+        score = SP_WIN_SCORE - ply;
+      } else {
+        const nextLo = (hashLo ^ ZOBRIST_LO[zIdx]) >>> 0;
+        const nextHi = (hashHi ^ ZOBRIST_HI[zIdx]) >>> 0;
+        score = -alphaBetaSemiPro(depth - 1, ply + 1, -beta, -alpha, opp, nextLo, nextHi, state);
+      }
+      board[m.y][m.x] = EMPTY;
+
+      if (state.aborted) return 0;
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestMoveCode = cellIdx;
+      }
+      if (score > alpha) alpha = score;
+      if (alpha >= beta) break;
+    }
+
+    if (!state.aborted) {
+      let storeScore = bestScore;
+      if (storeScore > SP_MATE_THRESHOLD) storeScore += ply;
+      else if (storeScore < -SP_MATE_THRESHOLD) storeScore -= ply;
+
+      spTtKeyHi[ttIdx] = hashHi;
+      spTtDepth[ttIdx] = depth;
+      spTtScore[ttIdx] = storeScore;
+      spTtMove[ttIdx] = bestMoveCode;
+      if (bestScore <= alphaOrig) spTtFlag[ttIdx] = SP_TT_UPPER;
+      else if (bestScore >= beta) spTtFlag[ttIdx] = SP_TT_LOWER;
+      else spTtFlag[ttIdx] = SP_TT_EXACT;
+    }
+
+    return bestScore;
+  }
+
+  function countStonesOnBoard() {
+    let count = 0;
+    let lastX = -1, lastY = -1;
+    for (let y = 0; y < BOARD_SIZE; y++) {
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        if (board[y][x] !== EMPTY) {
+          count++;
+          lastX = x;
+          lastY = y;
+        }
+      }
+    }
+    return { count, lastX, lastY };
+  }
+
+  async function getSemiProMove(session) {
+    // 1. Opening book for move 1 & move 2
+    const { count, lastX, lastY } = countStonesOnBoard();
+    const mid = Math.floor(BOARD_SIZE / 2);
+    if (count === 0) return { x: mid, y: mid };
+    if (count === 1) {
+      // Respond diagonally adjacent toward the center
+      const dx = lastX <= mid ? 1 : -1;
+      const dy = lastY <= mid ? 1 : -1;
+      const rx = lastX + dx;
+      const ry = lastY + dy;
+      if (inBounds(rx, ry) && board[ry][rx] === EMPTY) return { x: rx, y: ry };
+    }
+
+    // 2. Immediate win or immediate block
+    const win = findImmediateWin(aiColor);
+    if (win) return win;
+    const block = findImmediateWin(humanColor);
+    if (block) return block;
+
+    let yieldDeadline = performance.now() + 50;
+
+    // 3. Offensive VCF (四追い) search
+    const vcfWin = searchVCF(aiColor, 10, 4000);
+    if (vcfWin) return vcfWin;
+
+    if (performance.now() >= yieldDeadline) {
+      await yieldToMain();
+      if (session !== gameSessionId) return null;
+      yieldDeadline = performance.now() + 50;
+    }
+
+    // 4. Defensive VCF check: if opponent has a forced VCF, prioritize moves that refute it
+    const oppVcf = searchVCF(humanColor, 8, 2500);
+    let rootCandidates = generateOrderedMoves(aiColor, 16, -1);
+    if (rootCandidates.length === 0) return null;
+    if (rootCandidates.length === 1) return rootCandidates[0];
+
+    if (oppVcf) {
+      const refutations = [];
+      for (let i = 0; i < rootCandidates.length; i++) {
+        const m = rootCandidates[i];
+        board[m.y][m.x] = aiColor;
+
+        // If our move creates a four, opponent must answer it first
+        const ourWins = findFourWinSquaresAt(m.x, m.y, aiColor);
+        let stillHasVcf = false;
+        if (ourWins.length >= 2) {
+          stillHasVcf = false;
+        } else if (ourWins.length === 1) {
+          const d = ourWins[0];
+          if (humanColor === BLACK && getForbiddenReason(d.x, d.y, BLACK)) {
+            stillHasVcf = false;
+          } else {
+            board[d.y][d.x] = humanColor;
+            stillHasVcf = checkWin(d.x, d.y, humanColor) || !!searchVCF(humanColor, 6, 1200);
+            board[d.y][d.x] = EMPTY;
+          }
+        } else {
+          stillHasVcf = !!searchVCF(humanColor, 6, 1200);
+        }
+
+        board[m.y][m.x] = EMPTY;
+        if (!stillHasVcf) refutations.push(m);
+
+        if (performance.now() >= yieldDeadline) {
+          await yieldToMain();
+          if (session !== gameSessionId) return null;
+          yieldDeadline = performance.now() + 50;
+        }
+      }
+      if (refutations.length > 0) {
+        rootCandidates = refutations;
+        if (rootCandidates.length === 1) return rootCandidates[0];
+      }
+    }
+
+    // 5. Iterative-deepening Alpha-Beta search with Zobrist TT
+    spTtFlag.fill(0);
+    const { lo: rootLo, hi: rootHi } = computeBoardHash();
+    const startTime = performance.now();
+    const hardDeadline = startTime + 900;
+
+    let bestMove = rootCandidates[0];
+    let bestScore = -SP_WIN_SCORE * 2;
+    const maxDepth = 5;
+
+    for (let depth = 2; depth <= maxDepth; depth++) {
+      const state = { nodes: 0, hardDeadline, aborted: false };
+      let iterBestMove = null;
+      let iterBestScore = -SP_WIN_SCORE * 2;
+      let alpha = -SP_WIN_SCORE * 2;
+      const beta = SP_WIN_SCORE * 2;
+
+      // Put previous iteration's best move first for maximum beta cutoffs
+      if (bestMove) {
+        const idx = rootCandidates.findIndex(m => m.x === bestMove.x && m.y === bestMove.y);
+        if (idx > 0) {
+          const [prevBest] = rootCandidates.splice(idx, 1);
+          rootCandidates.unshift(prevBest);
+        }
+      }
+
+      for (let i = 0; i < rootCandidates.length; i++) {
+        const m = rootCandidates[i];
+        const cellIdx = m.y * BOARD_SIZE + m.x;
+        const zIdx = cellIdx * 2 + (aiColor - 1);
+
+        board[m.y][m.x] = aiColor;
+        let score;
+        if (checkWin(m.x, m.y, aiColor)) {
+          score = SP_WIN_SCORE;
+        } else {
+          const nextLo = (rootLo ^ ZOBRIST_LO[zIdx]) >>> 0;
+          const nextHi = (rootHi ^ ZOBRIST_HI[zIdx]) >>> 0;
+          score = -alphaBetaSemiPro(depth - 1, 1, -beta, -alpha, humanColor, nextLo, nextHi, state);
+        }
+        board[m.y][m.x] = EMPTY;
+
+        if (state.aborted) break;
+
+        if (score > iterBestScore) {
+          iterBestScore = score;
+          iterBestMove = m;
+        }
+        if (score > alpha) alpha = score;
+
+        if (performance.now() >= yieldDeadline) {
+          await yieldToMain();
+          if (session !== gameSessionId) return null;
+          yieldDeadline = performance.now() + 50;
+        }
+      }
+
+      if (!state.aborted && iterBestMove) {
+        bestMove = iterBestMove;
+        bestScore = iterBestScore;
+        if (bestScore >= SP_MATE_THRESHOLD) break;
+      } else {
+        // If aborted mid-iteration, still accept a clear winning move if found
+        if (iterBestMove && iterBestScore >= SP_MATE_THRESHOLD) {
+          bestMove = iterBestMove;
+        }
+        break;
+      }
+
+      // Stop if we've used > 45% of our time budget (next depth would likely time out)
+      if (performance.now() - startTime > 400) break;
+    }
+
+    return bestMove;
+  }
+
   // ---------- Confetti ----------
   let confettiParticles = [];
   let confettiAnimating = false;
@@ -598,6 +1489,7 @@
   }
 
   function newGame() {
+    gameSessionId++;
     board = createBoard();
     humanColor = playerColorSelect.value === 'white' ? WHITE : BLACK;
     aiColor = humanColor === BLACK ? WHITE : BLACK;
@@ -611,7 +1503,8 @@
     if (currentPlayer === aiColor) {
       setStatus('コンピュータが考えています…');
       aiThinking = true;
-      setTimeout(aiMove, 350);
+      const session = gameSessionId;
+      setTimeout(() => aiMove(session), 350);
     } else {
       setStatus(`あなたの番です（${stoneLabel(humanColor)}）`);
     }
@@ -664,13 +1557,17 @@
     currentPlayer = aiColor;
     setStatus('コンピュータが考えています…');
     aiThinking = true;
-    setTimeout(aiMove, 350);
+    const session = gameSessionId;
+    setTimeout(() => aiMove(session), 350);
   }
 
-  function aiMove() {
-    if (gameOver) return;
+  async function aiMove(session) {
+    if (gameOver || session !== gameSessionId) return;
     const difficulty = difficultySelect.value;
-    const move = getAIMove(difficulty);
+    const move = difficulty === 'semipro'
+      ? await getSemiProMove(session)
+      : getAIMove(difficulty);
+    if (gameOver || session !== gameSessionId) return;
     aiThinking = false;
     if (!move) {
       handleDraw();
