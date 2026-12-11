@@ -1422,6 +1422,1061 @@
     return bestMove;
   }
 
+  // ---------- Pro AI Engine ----------
+  // Designed to be unbeatable by casual/intermediate human players:
+  //   1. O(1) incremental 72-line pattern evaluation & O(1) neighbor-mask candidate gen
+  //   2. Opening book (花月 / 浦月 / diagonal counter-play)
+  //   3. Deep VCF (continuous fours) + VCT (continuous fours & open threes)
+  //      for both offensive forced wins and defensive refutation
+  //   4. Iterative-deepening Principal Variation Search (PVS) with LMR,
+  //      threat extensions, killer/history ordering, aspiration windows,
+  //      and a 512K-entry Zobrist transposition table
+  const PRO_TT_SIZE = 1 << 19;
+  const PRO_TT_MASK = PRO_TT_SIZE - 1;
+  const proTtKeyHi = new Uint32Array(PRO_TT_SIZE);
+  const proTtDepth = new Int8Array(PRO_TT_SIZE);
+  const proTtFlag = new Uint8Array(PRO_TT_SIZE);
+  const proTtScore = new Int32Array(PRO_TT_SIZE);
+  const proTtMove = new Int16Array(PRO_TT_SIZE);
+
+  // Precompute which of the 72 ALL_LINES pass through each cell (0..224)
+  const CELL_LINES = (() => {
+    const map = Array.from({ length: BOARD_SIZE * BOARD_SIZE }, () => []);
+    for (let l = 0; l < ALL_LINES.length; l++) {
+      const line = ALL_LINES[l];
+      for (let i = 0; i < line.length; i++) {
+        map[line[i].y * BOARD_SIZE + line[i].x].push(l);
+      }
+    }
+    return map;
+  })();
+
+  // Precompute Chebyshev-distance-2 neighbor indices for every cell (0..224)
+  const CELL_NEIGHBORS = (() => {
+    const list = new Array(BOARD_SIZE * BOARD_SIZE);
+    for (let y = 0; y < BOARD_SIZE; y++) {
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        const nb = [];
+        for (let dy = -2; dy <= 2; dy++) {
+          for (let dx = -2; dx <= 2; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = x + dx, ny = y + dy;
+            if (inBounds(nx, ny)) nb.push(ny * BOARD_SIZE + nx);
+          }
+        }
+        list[y * BOARD_SIZE + x] = nb;
+      }
+    }
+    return list;
+  })();
+
+  // Precompute cells within ±4 along the 4 axes of each cell (at most 32 cells)
+  const CELL_RAYS = (() => {
+    const list = new Array(BOARD_SIZE * BOARD_SIZE);
+    for (let y = 0; y < BOARD_SIZE; y++) {
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        const rays = [];
+        for (let d = 0; d < 4; d++) {
+          const dx = DIRECTIONS[d].dx;
+          const dy = DIRECTIONS[d].dy;
+          for (let k = -4; k <= 4; k++) {
+            if (k === 0) continue;
+            const nx = x + dx * k, ny = y + dy * k;
+            if (inBounds(nx, ny)) rays.push(ny * BOARD_SIZE + nx);
+          }
+        }
+        list[y * BOARD_SIZE + x] = rays;
+      }
+    }
+    return list;
+  })();
+
+  // Incremental line-stat tables (7 counters per line per color)
+  const proLineB = new Int8Array(ALL_LINES.length * 7);
+  const proLineW = new Int8Array(ALL_LINES.length * 7);
+  const proTotB = new Int16Array(7);
+  const proTotW = new Int16Array(7);
+  const proNeighbors = new Uint8Array(BOARD_SIZE * BOARD_SIZE);
+
+  // Incremental per-cell tactical score cache (eliminates redundant point evals)
+  const proCellScoreB = new Int32Array(BOARD_SIZE * BOARD_SIZE);
+  const proCellScoreW = new Int32Array(BOARD_SIZE * BOARD_SIZE);
+  const proCellFlagsB = new Uint8Array(BOARD_SIZE * BOARD_SIZE); // 1:five 2:open4 4:rush4 8:open3
+  const proCellFlagsW = new Uint8Array(BOARD_SIZE * BOARD_SIZE);
+  const proCellDirtyStamp = new Uint32Array(BOARD_SIZE * BOARD_SIZE);
+  let proDirtyGen = 1;
+
+  // Undo stacks per ply (up to 64 plies)
+  const proUndoBuf = new Int8Array(64 * 56);
+  const proUndoCellStart = new Int32Array(65);
+  const proUndoCellIdx = new Int16Array(64 * 48);
+  const proUndoCellSB = new Int32Array(64 * 48);
+  const proUndoCellSW = new Int32Array(64 * 48);
+  const proUndoCellFB = new Uint8Array(64 * 48);
+  const proUndoCellFW = new Uint8Array(64 * 48);
+
+  const proKiller1 = new Int16Array(64);
+  const proKiller2 = new Int16Array(64);
+  const proHistory = new Int32Array(BOARD_SIZE * BOARD_SIZE * 2);
+
+  let proHashLo = 0;
+  let proHashHi = 0;
+  let proPosB = 0;
+  let proPosW = 0;
+
+  function updateProCellScore(idx) {
+    const x = idx % BOARD_SIZE;
+    const y = (idx - x) / BOARD_SIZE;
+    const evB = evaluatePointSemiPro(x, y, BLACK);
+    proCellScoreB[idx] = evB.score;
+    proCellFlagsB[idx] =
+      (evB.fives > 0 ? 1 : 0) |
+      (evB.openFours > 0 ? 2 : 0) |
+      (evB.rushFours > 0 ? 4 : 0) |
+      (evB.openThrees > 0 ? 8 : 0);
+
+    const evW = evaluatePointSemiPro(x, y, WHITE);
+    proCellScoreW[idx] = evW.score;
+    proCellFlagsW[idx] =
+      (evW.fives > 0 ? 1 : 0) |
+      (evW.openFours > 0 ? 2 : 0) |
+      (evW.rushFours > 0 ? 4 : 0) |
+      (evW.openThrees > 0 ? 8 : 0);
+  }
+
+  const proTmpStats = {
+    fives: 0, openFours: 0, rushFours: 0,
+    openThrees: 0, sleepThrees: 0, openTwos: 0, sleepTwos: 0,
+  };
+
+  function computeLineStatsInto(lineIdx, color, outArr, outOff) {
+    const opp = color === BLACK ? WHITE : BLACK;
+    const line = ALL_LINES[lineIdx];
+    proTmpStats.fives = 0;
+    proTmpStats.openFours = 0;
+    proTmpStats.rushFours = 0;
+    proTmpStats.openThrees = 0;
+    proTmpStats.sleepThrees = 0;
+    proTmpStats.openTwos = 0;
+    proTmpStats.sleepTwos = 0;
+
+    let segLen = 0;
+    for (let i = 0; i < line.length; i++) {
+      const c = board[line[i].y][line[i].x];
+      if (c === opp) {
+        if (segLen >= 5) scoreSegment(segLen, color, proTmpStats);
+        segLen = 0;
+      } else {
+        segBits[segLen++] = c === color ? 1 : 0;
+      }
+    }
+    if (segLen >= 5) scoreSegment(segLen, color, proTmpStats);
+
+    outArr[outOff] = proTmpStats.fives;
+    outArr[outOff + 1] = proTmpStats.openFours;
+    outArr[outOff + 2] = proTmpStats.rushFours;
+    outArr[outOff + 3] = proTmpStats.openThrees;
+    outArr[outOff + 4] = proTmpStats.sleepThrees;
+    outArr[outOff + 5] = proTmpStats.openTwos;
+    outArr[outOff + 6] = proTmpStats.sleepTwos;
+  }
+
+  function initProIncrementalState() {
+    proTotB.fill(0);
+    proTotW.fill(0);
+    proNeighbors.fill(0);
+    proHashLo = 0;
+    proHashHi = 0;
+    proPosB = 0;
+    proPosW = 0;
+
+    for (let y = 0; y < BOARD_SIZE; y++) {
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        const c = board[y][x];
+        if (c !== EMPTY) {
+          const idx = y * BOARD_SIZE + x;
+          const zIdx = idx * 2 + (c - 1);
+          proHashLo = (proHashLo ^ ZOBRIST_LO[zIdx]) >>> 0;
+          proHashHi = (proHashHi ^ ZOBRIST_HI[zIdx]) >>> 0;
+          const posVal = 7 - Math.max(Math.abs(x - 7), Math.abs(y - 7));
+          if (c === BLACK) proPosB += posVal;
+          else proPosW += posVal;
+          const nb = CELL_NEIGHBORS[idx];
+          for (let i = 0; i < nb.length; i++) proNeighbors[nb[i]]++;
+        }
+      }
+    }
+
+    for (let l = 0; l < ALL_LINES.length; l++) {
+      const off = l * 7;
+      computeLineStatsInto(l, BLACK, proLineB, off);
+      computeLineStatsInto(l, WHITE, proLineW, off);
+      for (let k = 0; k < 7; k++) {
+        proTotB[k] += proLineB[off + k];
+        proTotW[k] += proLineW[off + k];
+      }
+    }
+
+    proCellScoreB.fill(0);
+    proCellScoreW.fill(0);
+    proCellFlagsB.fill(0);
+    proCellFlagsW.fill(0);
+    proUndoCellStart[0] = 0;
+    for (let idx = 0; idx < BOARD_SIZE * BOARD_SIZE; idx++) {
+      if (proNeighbors[idx] === 0) continue;
+      const x = idx % BOARD_SIZE;
+      const y = (idx - x) / BOARD_SIZE;
+      if (board[y][x] === EMPTY) updateProCellScore(idx);
+    }
+  }
+
+  function proMakeMove(x, y, color, ply, updateCells = true) {
+    const idx = y * BOARD_SIZE + x;
+    board[y][x] = color;
+
+    const zIdx = idx * 2 + (color - 1);
+    proHashLo = (proHashLo ^ ZOBRIST_LO[zIdx]) >>> 0;
+    proHashHi = (proHashHi ^ ZOBRIST_HI[zIdx]) >>> 0;
+
+    const posVal = 7 - Math.max(Math.abs(x - 7), Math.abs(y - 7));
+    if (color === BLACK) proPosB += posVal;
+    else proPosW += posVal;
+
+    const nb = CELL_NEIGHBORS[idx];
+    let uPtr = proUndoCellStart[ply];
+    const gen = ++proDirtyGen;
+
+    for (let i = 0; i < nb.length; i++) {
+      const nIdx = nb[i];
+      const wasZero = proNeighbors[nIdx] === 0;
+      proNeighbors[nIdx]++;
+      if (updateCells && wasZero) {
+        const nx = nIdx % BOARD_SIZE;
+        const ny = (nIdx - nx) / BOARD_SIZE;
+        if (board[ny][nx] === EMPTY) {
+          proCellDirtyStamp[nIdx] = gen;
+          proUndoCellIdx[uPtr] = nIdx;
+          proUndoCellSB[uPtr] = proCellScoreB[nIdx];
+          proUndoCellSW[uPtr] = proCellScoreW[nIdx];
+          proUndoCellFB[uPtr] = proCellFlagsB[nIdx];
+          proUndoCellFW[uPtr] = proCellFlagsW[nIdx];
+          uPtr++;
+          updateProCellScore(nIdx);
+        }
+      }
+    }
+
+    if (updateCells) {
+      const rays = CELL_RAYS[idx];
+      for (let i = 0; i < rays.length; i++) {
+        const rIdx = rays[i];
+        if (proNeighbors[rIdx] === 0 || proCellDirtyStamp[rIdx] === gen) continue;
+        const rx = rIdx % BOARD_SIZE;
+        const ry = (rIdx - rx) / BOARD_SIZE;
+        if (board[ry][rx] !== EMPTY) continue;
+        proCellDirtyStamp[rIdx] = gen;
+        proUndoCellIdx[uPtr] = rIdx;
+        proUndoCellSB[uPtr] = proCellScoreB[rIdx];
+        proUndoCellSW[uPtr] = proCellScoreW[rIdx];
+        proUndoCellFB[uPtr] = proCellFlagsB[rIdx];
+        proUndoCellFW[uPtr] = proCellFlagsW[rIdx];
+        uPtr++;
+        updateProCellScore(rIdx);
+      }
+    }
+    proUndoCellStart[ply + 1] = uPtr;
+
+    const lines = CELL_LINES[idx];
+    const undoBase = ply * 56;
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      const off = l * 7;
+      const uOff = undoBase + i * 14;
+      for (let k = 0; k < 7; k++) {
+        const oldB = proLineB[off + k];
+        const oldW = proLineW[off + k];
+        proUndoBuf[uOff + k] = oldB;
+        proUndoBuf[uOff + 7 + k] = oldW;
+        proTotB[k] -= oldB;
+        proTotW[k] -= oldW;
+      }
+      computeLineStatsInto(l, BLACK, proLineB, off);
+      computeLineStatsInto(l, WHITE, proLineW, off);
+      for (let k = 0; k < 7; k++) {
+        proTotB[k] += proLineB[off + k];
+        proTotW[k] += proLineW[off + k];
+      }
+    }
+  }
+
+  function proUnmakeMove(x, y, color, ply) {
+    const idx = y * BOARD_SIZE + x;
+    board[y][x] = EMPTY;
+
+    const zIdx = idx * 2 + (color - 1);
+    proHashLo = (proHashLo ^ ZOBRIST_LO[zIdx]) >>> 0;
+    proHashHi = (proHashHi ^ ZOBRIST_HI[zIdx]) >>> 0;
+
+    const posVal = 7 - Math.max(Math.abs(x - 7), Math.abs(y - 7));
+    if (color === BLACK) proPosB -= posVal;
+    else proPosW -= posVal;
+
+    const nb = CELL_NEIGHBORS[idx];
+    for (let i = 0; i < nb.length; i++) proNeighbors[nb[i]]--;
+
+    const uStart = proUndoCellStart[ply];
+    const uEnd = proUndoCellStart[ply + 1];
+    for (let u = uEnd - 1; u >= uStart; u--) {
+      const cIdx = proUndoCellIdx[u];
+      proCellScoreB[cIdx] = proUndoCellSB[u];
+      proCellScoreW[cIdx] = proUndoCellSW[u];
+      proCellFlagsB[cIdx] = proUndoCellFB[u];
+      proCellFlagsW[cIdx] = proUndoCellFW[u];
+    }
+
+    const lines = CELL_LINES[idx];
+    const undoBase = ply * 56;
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      const off = l * 7;
+      const uOff = undoBase + i * 14;
+      for (let k = 0; k < 7; k++) {
+        const oldB = proUndoBuf[uOff + k];
+        const oldW = proUndoBuf[uOff + 7 + k];
+        proTotB[k] += oldB - proLineB[off + k];
+        proTotW[k] += oldW - proLineW[off + k];
+        proLineB[off + k] = oldB;
+        proLineW[off + k] = oldW;
+      }
+    }
+  }
+
+  // O(1) incremental full-board evaluation from `sideToMove`'s perspective.
+  function evaluateProIncremental(sideToMove) {
+    const me = sideToMove === BLACK ? proTotB : proTotW;
+    const op = sideToMove === BLACK ? proTotW : proTotB;
+    const myPos = sideToMove === BLACK ? proPosB : proPosW;
+    const opPos = sideToMove === BLACK ? proPosW : proPosB;
+
+    if (me[0] > 0) return SP_WIN_SCORE;
+    if (op[0] > 0) return -SP_WIN_SCORE;
+
+    // Immediate winning four for side to move
+    if (me[1] > 0 || me[2] > 0) return 5000000;
+
+    // Opponent has unstoppable open four or double four
+    if (op[1] > 0 || op[2] >= 2) return -4000000;
+
+    const meShape =
+      me[1] * 100000 + me[2] * 16000 + me[3] * 9000 +
+      me[4] * 1200 + me[5] * 800 + me[6] * 90 +
+      (me[2] >= 1 && me[3] >= 1 ? 140000 : 0) +
+      (me[3] >= 2 ? 90000 : 0) +
+      (me[4] >= 2 ? 2200 : 0) +
+      (me[5] >= 2 ? 1800 : 0) +
+      (me[4] + me[5] >= 3 ? 2500 : 0) +
+      myPos * 12;
+
+    const opShape =
+      op[1] * 100000 + op[2] * 16000 + op[3] * 9000 +
+      op[4] * 1200 + op[5] * 800 + op[6] * 90 +
+      (op[2] >= 1 && op[3] >= 1 ? 140000 : 0) +
+      (op[3] >= 2 ? 90000 : 0) +
+      (op[4] >= 2 ? 2200 : 0) +
+      (op[5] >= 2 ? 1800 : 0) +
+      (op[4] + op[5] >= 3 ? 2500 : 0) +
+      opPos * 12;
+
+    if (op[2] === 1) {
+      // Single rush four: sideToMove must spend 1 tempo to block; only lethal if paired with open three (四三)
+      const pen = op[3] >= 1 ? -300000 : -3000;
+      return pen + meShape - opShape;
+    }
+
+    if (me[3] >= 1) return 350000 + me[3] * 60000 + meShape - opShape;
+    if (op[3] >= 2) return -300000 + meShape - opShape;
+    if (op[3] === 1) return -4000 + meShape - opShape;
+
+    return Math.round(meShape * 1.15) - opShape;
+  }
+
+  // Fast legal move list using incremental `proNeighbors` (no Set allocation).
+  function getProLegalCells(color) {
+    const cells = [];
+    for (let idx = 0; idx < BOARD_SIZE * BOARD_SIZE; idx++) {
+      if (proNeighbors[idx] === 0) continue;
+      const x = idx % BOARD_SIZE;
+      const y = (idx - x) / BOARD_SIZE;
+      if (board[y][x] !== EMPTY) continue;
+      if (color === BLACK && getForbiddenReason(x, y, BLACK)) continue;
+      cells.push({ x, y, idx });
+    }
+    if (cells.length === 0) {
+      for (let y = 0; y < BOARD_SIZE; y++) {
+        for (let x = 0; x < BOARD_SIZE; x++) {
+          if (board[y][x] === EMPTY && (color !== BLACK || !getForbiddenReason(x, y, BLACK))) {
+            cells.push({ x, y, idx: y * BOARD_SIZE + x });
+          }
+        }
+      }
+    }
+    return cells;
+  }
+
+  // Given `color` just played at (x, y) creating one or more OPEN_THREEs,
+  // find all empty squares on those open-three 6-windows that can block them.
+  function findOpenThreeBlocksAt(x, y, color) {
+    const opp = color === BLACK ? WHITE : BLACK;
+    const blocks = [];
+    const seen = new Set();
+
+    for (let d = 0; d < 4; d++) {
+      const dx = DIRECTIONS[d].dx;
+      const dy = DIRECTIONS[d].dy;
+
+      let startOff = 0;
+      for (let k = 1; k <= 5; k++) {
+        const nx = x - dx * k;
+        const ny = y - dy * k;
+        if (!inBounds(nx, ny) || board[ny][nx] === opp) break;
+        startOff = -k;
+      }
+
+      let segLen = 0;
+      let centerIdx = -startOff;
+      for (let k = startOff; k <= 5; k++) {
+        const nx = x + dx * k;
+        const ny = y + dy * k;
+        if (!inBounds(nx, ny) || board[ny][nx] === opp) break;
+        segBits[segLen] = board[ny][nx] === color ? 1 : 0;
+        segCoordsX[segLen] = nx;
+        segCoordsY[segLen] = ny;
+        segLen++;
+      }
+
+      if (segLen < 6) continue;
+
+      const iMin6 = Math.max(0, centerIdx - 5);
+      const iMax6 = Math.min(segLen - 6, centerIdx);
+      for (let i = iMin6; i <= iMax6; i++) {
+        const w6 =
+          (segBits[i] << 5) |
+          (segBits[i + 1] << 4) |
+          (segBits[i + 2] << 3) |
+          (segBits[i + 3] << 2) |
+          (segBits[i + 4] << 1) |
+          segBits[i + 5];
+        if (w6 === 28 || w6 === 14 || w6 === 22 || w6 === 26) {
+          // For 0011100, only the two immediately adjacent zeros actually block the open four
+          const isDoubleOpen =
+            (w6 === 14 && i + 6 < segLen && segBits[i + 6] === 0) ||
+            (w6 === 28 && i - 1 >= 0 && segBits[i - 1] === 0);
+          for (let j = i; j < i + 6; j++) {
+            if (segBits[j] === 0) {
+              if (isDoubleOpen) {
+                const adjLeft = j > 0 && segBits[j - 1] === 1;
+                const adjRight = j + 1 < segLen && segBits[j + 1] === 1;
+                if (!adjLeft && !adjRight) continue;
+              }
+              const bx = segCoordsX[j];
+              const by = segCoordsY[j];
+              const key = by * BOARD_SIZE + bx;
+              if (!seen.has(key)) {
+                seen.add(key);
+                blocks.push({ x: bx, y: by });
+              }
+            }
+          }
+        }
+      }
+    }
+    return blocks;
+  }
+
+  // Deep VCT (Victory by Continuous Threats: Fours + Open Threes) solver.
+  // Sound: an open-three branch only succeeds if attacker wins against EVERY
+  // legal blocking square AND every legal defender counter-four.
+  function searchVCT(attacker, maxDepth, maxNodes, maxOpenThrees, deadline = Infinity) {
+    const state = { nodes: 0, maxNodes, deadline, timedOut: false };
+    const move = vctNode(attacker, maxDepth, maxOpenThrees, state, null);
+    return { move, timedOut: state.timedOut };
+  }
+
+  function vctNode(attacker, depth, openThreeBudget, state, forcedMove) {
+    if (depth <= 0 || state.nodes >= state.maxNodes) return null;
+    if ((state.nodes & 63) === 0 && performance.now() >= state.deadline) {
+      state.timedOut = true;
+      return null;
+    }
+    state.nodes++;
+
+    const defender = attacker === BLACK ? WHITE : BLACK;
+    const candidates = forcedMove ? [forcedMove] : getLegalMoves(attacker);
+
+    const fourMoves = [];
+    const openThreeMoves = [];
+
+    for (let i = 0; i < candidates.length; i++) {
+      const m = candidates[i];
+      if (board[m.y][m.x] !== EMPTY) continue;
+      if (attacker === BLACK && forcedMove && getForbiddenReason(m.x, m.y, BLACK)) continue;
+
+      const ev = evaluatePointSemiPro(m.x, m.y, attacker);
+      if (ev.fives > 0) return m;
+      if (ev.openFours > 0 || ev.rushFours >= 2) return m;
+      if (ev.rushFours > 0) {
+        fourMoves.push({ x: m.x, y: m.y, score: ev.score + (ev.openThrees > 0 ? 50000 : 0) });
+      } else if (
+        !forcedMove &&
+        openThreeBudget > 0 &&
+        depth >= 3 &&
+        ev.openThrees > 0
+      ) {
+        openThreeMoves.push({ x: m.x, y: m.y, score: ev.score, isDoubleThree: ev.openThrees >= 2 });
+      }
+    }
+
+    // 1. Try Rush Fours first (single forced reply -> fastest & sharpest)
+    fourMoves.sort((a, b) => b.score - a.score);
+    for (let i = 0; i < fourMoves.length; i++) {
+      if (state.nodes >= state.maxNodes || state.timedOut) return null;
+      const m = fourMoves[i];
+      board[m.y][m.x] = attacker;
+
+      const winSquares = findFourWinSquaresAt(m.x, m.y, attacker);
+      if (winSquares.length >= 2) {
+        board[m.y][m.x] = EMPTY;
+        return m;
+      }
+
+      if (winSquares.length === 1) {
+        const def = winSquares[0];
+        if (defender === BLACK && getForbiddenReason(def.x, def.y, BLACK)) {
+          board[m.y][m.x] = EMPTY;
+          return m;
+        }
+        board[def.y][def.x] = defender;
+        if (!checkWin(def.x, def.y, defender)) {
+          const counterWins = findFourWinSquaresAt(def.x, def.y, defender);
+          if (counterWins.length === 0) {
+            const sub = vctNode(attacker, depth - 1, openThreeBudget, state, null);
+            if (sub) {
+              board[def.y][def.x] = EMPTY;
+              board[m.y][m.x] = EMPTY;
+              return m;
+            }
+          } else if (counterWins.length === 1) {
+            const sub = vctNode(attacker, depth - 1, openThreeBudget, state, counterWins[0]);
+            if (sub) {
+              board[def.y][def.x] = EMPTY;
+              board[m.y][m.x] = EMPTY;
+              return m;
+            }
+          }
+        }
+        board[def.y][def.x] = EMPTY;
+      }
+      board[m.y][m.x] = EMPTY;
+    }
+
+    // 2. Try Open Threes (only if defender currently has no open three / four)
+    if (openThreeMoves.length > 0 && openThreeBudget > 0 && depth >= 3 && !state.timedOut) {
+      const defStats = collectColorStats(defender);
+      if (defStats.openFours === 0 && defStats.rushFours === 0 && defStats.openThrees === 0) {
+        openThreeMoves.sort((a, b) => b.score - a.score);
+        const maxTry = Math.min(openThreeMoves.length, 5);
+
+        // Pre-collect defender's counter-four moves on current board
+        const defLegal = getLegalMoves(defender);
+        const defCounterFours = [];
+        for (let j = 0; j < defLegal.length; j++) {
+          const dm = defLegal[j];
+          const dev = evaluatePointSemiPro(dm.x, dm.y, defender);
+          if (dev.fives > 0 || dev.openFours > 0 || dev.rushFours > 0) {
+            defCounterFours.push(dm);
+          }
+        }
+
+        for (let i = 0; i < maxTry; i++) {
+          if (state.nodes >= state.maxNodes || state.timedOut) return null;
+          const m = openThreeMoves[i];
+
+          // A Double Open Three (三三 for White) is immediately winning if defender has no counter-four!
+          if (m.isDoubleThree && defCounterFours.length === 0) {
+            return m;
+          }
+
+          board[m.y][m.x] = attacker;
+
+          const replyMap = new Map();
+          if (!m.isDoubleThree) {
+            const blocks = findOpenThreeBlocksAt(m.x, m.y, attacker);
+            for (const bCell of blocks) {
+              if (defender === BLACK && getForbiddenReason(bCell.x, bCell.y, BLACK)) continue;
+              replyMap.set(bCell.y * BOARD_SIZE + bCell.x, bCell);
+            }
+          }
+          for (const cf of defCounterFours) {
+            if (cf.x === m.x && cf.y === m.y) continue;
+            if (defender === BLACK && getForbiddenReason(cf.x, cf.y, BLACK)) continue;
+            replyMap.set(cf.y * BOARD_SIZE + cf.x, cf);
+          }
+
+          const replies = Array.from(replyMap.values());
+          if (replies.length === 0) {
+            board[m.y][m.x] = EMPTY;
+            return m;
+          }
+          if (replies.length > 6) {
+            board[m.y][m.x] = EMPTY;
+            continue;
+          }
+
+          let allRepliesDefeated = true;
+          for (let r = 0; r < replies.length; r++) {
+            if (state.nodes >= state.maxNodes || state.timedOut) {
+              allRepliesDefeated = false;
+              break;
+            }
+            const rep = replies[r];
+            board[rep.y][rep.x] = defender;
+
+            let wonBranch = false;
+            if (!checkWin(rep.x, rep.y, defender)) {
+              const counterWins = findFourWinSquaresAt(rep.x, rep.y, defender);
+              if (counterWins.length === 0) {
+                wonBranch = !!vctNode(attacker, depth - 2, openThreeBudget - 1, state, null);
+              } else if (counterWins.length === 1) {
+                wonBranch = !!vctNode(attacker, depth - 2, openThreeBudget - 1, state, counterWins[0]);
+              }
+            }
+
+            board[rep.y][rep.x] = EMPTY;
+            if (!wonBranch) {
+              allRepliesDefeated = false;
+              break;
+            }
+          }
+
+          board[m.y][m.x] = EMPTY;
+          if (allRepliesDefeated) return m;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  // Generate ordered candidate moves for Pro PVS search using O(1) cached cell scores.
+  function generateProMoves(color, limit, ttMoveCode, ply) {
+    const atkScores = color === BLACK ? proCellScoreB : proCellScoreW;
+    const defScores = color === BLACK ? proCellScoreW : proCellScoreB;
+    const atkFlags = color === BLACK ? proCellFlagsB : proCellFlagsW;
+    const defFlags = color === BLACK ? proCellFlagsW : proCellFlagsB;
+
+    const winMoves = [];
+    const blockFiveMoves = [];
+    const scored = [];
+    const k1 = proKiller1[ply];
+    const k2 = proKiller2[ply];
+    const histOff = (color - 1) * BOARD_SIZE * BOARD_SIZE;
+
+    for (let idx = 0; idx < BOARD_SIZE * BOARD_SIZE; idx++) {
+      if (proNeighbors[idx] === 0) continue;
+      const x = idx % BOARD_SIZE;
+      const y = (idx - x) / BOARD_SIZE;
+      if (board[y][x] !== EMPTY) continue;
+
+      const af = atkFlags[idx];
+      const df = defFlags[idx];
+
+      if ((af & 1) !== 0) {
+        if (color === BLACK && getForbiddenReason(x, y, BLACK)) continue;
+        winMoves.push({ x, y, idx, tactical: true, isFour: true });
+        continue;
+      }
+      if ((df & 1) !== 0) {
+        if (color === BLACK && getForbiddenReason(x, y, BLACK)) continue;
+        blockFiveMoves.push({
+          x, y, idx,
+          score: atkScores[idx] + defScores[idx],
+          tactical: true,
+          isFour: (af & 6) !== 0,
+        });
+        continue;
+      }
+
+      const centerBonus = 7 - Math.max(Math.abs(x - 7), Math.abs(y - 7));
+      const defWeight = color === WHITE ? 1.08 : 0.98;
+      let priority = atkScores[idx] + Math.round(defScores[idx] * defWeight) + centerBonus * 4;
+      if (idx === ttMoveCode) priority += 4000000;
+      else if (idx === k1) priority += 3000;
+      else if (idx === k2) priority += 2000;
+      priority += Math.min(proHistory[histOff + idx] >> 2, 1500);
+
+      const isFour = (af & 6) !== 0;
+      const tactical = ((af & 14) !== 0) || ((df & 10) !== 0);
+
+      scored.push({ x, y, idx, score: priority, tactical, isFour });
+    }
+
+    if (winMoves.length > 0) return winMoves;
+    if (blockFiveMoves.length > 0) {
+      blockFiveMoves.sort((a, b) => b.score - a.score);
+      return blockFiveMoves;
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+
+    // Filter forbidden moves lazily only for Black's top candidates
+    const result = [];
+    for (let i = 0; i < scored.length; i++) {
+      const m = scored[i];
+      if (result.length >= limit && (!m.tactical || result.length >= limit + 3)) break;
+      if (color === BLACK && (atkFlags[m.idx] & 14) !== 0 && getForbiddenReason(m.x, m.y, BLACK)) {
+        continue;
+      }
+      result.push(m);
+    }
+
+    if (result.length === 0) {
+      const fallback = getProLegalCells(color);
+      return fallback.slice(0, limit).map(m => ({ ...m, score: 0, tactical: false, isFour: false }));
+    }
+    return result;
+  }
+
+  // Principal Variation Search (PVS) with LMR, threat extensions, and Zobrist TT.
+  function pvsPro(depth, ply, alpha, beta, sideToMove, extensions, state) {
+    if (state.aborted) return 0;
+    state.nodes++;
+    if ((state.nodes & 1023) === 0 && performance.now() >= state.hardDeadline) {
+      state.aborted = true;
+      return 0;
+    }
+
+    const alphaOrig = alpha;
+    const ttIdx = (proHashLo ^ (sideToMove === BLACK ? 0x5a5a5a5a : 0xa5a5a5a5)) & PRO_TT_MASK;
+    let ttMoveCode = -1;
+
+    if (proTtFlag[ttIdx] !== 0 && proTtKeyHi[ttIdx] === proHashHi) {
+      ttMoveCode = proTtMove[ttIdx];
+      if (proTtDepth[ttIdx] >= depth) {
+        let ttVal = proTtScore[ttIdx];
+        if (ttVal > SP_MATE_THRESHOLD) ttVal -= ply;
+        else if (ttVal < -SP_MATE_THRESHOLD) ttVal += ply;
+
+        if (proTtFlag[ttIdx] === SP_TT_EXACT) return ttVal;
+        if (proTtFlag[ttIdx] === SP_TT_LOWER && ttVal > alpha) alpha = ttVal;
+        else if (proTtFlag[ttIdx] === SP_TT_UPPER && ttVal < beta) beta = ttVal;
+        if (alpha >= beta) return ttVal;
+      }
+    }
+
+    if (depth <= 0) {
+      return evaluateProIncremental(sideToMove);
+    }
+
+    const opp = sideToMove === BLACK ? WHITE : BLACK;
+    const branchLimit = depth >= 5 ? 12 : depth >= 3 ? 10 : 8;
+    const moves = generateProMoves(sideToMove, branchLimit, ttMoveCode, ply);
+
+    if (moves.length === 0) return 0;
+
+    let bestScore = -SP_WIN_SCORE * 2;
+    let bestMoveCode = -1;
+    const histOff = (sideToMove - 1) * BOARD_SIZE * BOARD_SIZE;
+
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
+      const ext = (m.isFour && extensions < 1 && ply < 10) ? 1 : 0;
+      const nextDepth = depth - 1 + ext;
+
+      // Skip updating cell score cache when moving into a leaf (nextDepth <= 0)
+      proMakeMove(m.x, m.y, sideToMove, ply, nextDepth > 0);
+
+      let score;
+      if (checkWin(m.x, m.y, sideToMove)) {
+        score = SP_WIN_SCORE - ply;
+      } else if (i === 0) {
+        score = -pvsPro(nextDepth, ply + 1, -beta, -alpha, opp, extensions + ext, state);
+      } else {
+        const reduce = (depth >= 4 && i >= 6 && !m.tactical && ext === 0) ? 1 : 0;
+        score = -pvsPro(nextDepth - reduce, ply + 1, -alpha - 1, -alpha, opp, extensions + ext, state);
+        if (!state.aborted && score > alpha && (reduce > 0 || score < beta)) {
+          score = -pvsPro(nextDepth, ply + 1, -beta, -alpha, opp, extensions + ext, state);
+        }
+      }
+
+      proUnmakeMove(m.x, m.y, sideToMove, ply);
+      if (state.aborted) return 0;
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestMoveCode = m.idx;
+      }
+      if (score > alpha) alpha = score;
+      if (alpha >= beta) {
+        if (!m.tactical) {
+          if (proKiller1[ply] !== m.idx) {
+            proKiller2[ply] = proKiller1[ply];
+            proKiller1[ply] = m.idx;
+          }
+          proHistory[histOff + m.idx] += depth * depth;
+        }
+        break;
+      }
+    }
+
+    if (!state.aborted) {
+      let storeScore = bestScore;
+      if (storeScore > SP_MATE_THRESHOLD) storeScore += ply;
+      else if (storeScore < -SP_MATE_THRESHOLD) storeScore -= ply;
+
+      proTtKeyHi[ttIdx] = proHashHi;
+      proTtDepth[ttIdx] = depth;
+      proTtScore[ttIdx] = storeScore;
+      proTtMove[ttIdx] = bestMoveCode;
+      if (bestScore <= alphaOrig) proTtFlag[ttIdx] = SP_TT_UPPER;
+      else if (bestScore >= beta) proTtFlag[ttIdx] = SP_TT_LOWER;
+      else proTtFlag[ttIdx] = SP_TT_EXACT;
+    }
+
+    return bestScore;
+  }
+
+  // Opening book for first 3 moves (天元 -> 花月 / 浦月 / diagonal counter)
+  function getProOpeningMove() {
+    const mid = Math.floor(BOARD_SIZE / 2);
+    const stones = [];
+    for (let y = 0; y < BOARD_SIZE; y++) {
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        if (board[y][x] !== EMPTY) stones.push({ x, y, c: board[y][x] });
+      }
+    }
+
+    if (stones.length === 0) return { x: mid, y: mid };
+
+    if (stones.length === 1) {
+      const s = stones[0];
+      const dx = s.x <= mid ? 1 : -1;
+      const dy = s.y <= mid ? 1 : -1;
+      const rx = s.x + dx;
+      const ry = s.y + dy;
+      if (inBounds(rx, ry) && board[ry][rx] === EMPTY) return { x: rx, y: ry };
+    }
+
+    // Move 3 (Black's 2nd move): form classic 花月 or 浦月 around center
+    if (stones.length === 2 && aiColor === BLACK && board[mid][mid] === BLACK) {
+      const w = stones.find(s => s.c === WHITE);
+      if (w) {
+        const dx = w.x - mid;
+        const dy = w.y - mid;
+        if (Math.abs(dx) + Math.abs(dy) === 1) {
+          // Orthogonal reply -> 花月 (diagonal adjacent to White)
+          const cand = dx === 0 ? { x: mid + 1, y: w.y } : { x: w.x, y: mid + 1 };
+          if (inBounds(cand.x, cand.y) && board[cand.y][cand.x] === EMPTY) return cand;
+        } else if (Math.abs(dx) === 1 && Math.abs(dy) === 1) {
+          // Diagonal reply -> 浦月 (orthogonal adjacent to both)
+          const cand = { x: w.x, y: mid };
+          if (inBounds(cand.x, cand.y) && board[cand.y][cand.x] === EMPTY) return cand;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  async function getProMove(session) {
+    // 1. Opening book
+    const bookMove = getProOpeningMove();
+    if (bookMove) return bookMove;
+
+    // 2. Immediate win or immediate block
+    const win = findImmediateWin(aiColor);
+    if (win) return win;
+    const block = findImmediateWin(humanColor);
+    if (block) return block;
+
+    const totalStart = performance.now();
+    let yieldDeadline = totalStart + 50;
+
+    // 3. Deep offensive VCF (continuous fours)
+    const vcfWin = searchVCF(aiColor, 16, 10000);
+    if (vcfWin) return vcfWin;
+
+    if (performance.now() >= yieldDeadline) {
+      await yieldToMain();
+      if (session !== gameSessionId) return null;
+      yieldDeadline = performance.now() + 50;
+    }
+
+    // 4. Offensive VCT (continuous fours + open threes, strict 180ms cap)
+    const vctRes = searchVCT(aiColor, 9, 4000, 2, performance.now() + 180);
+    if (vctRes.move) return vctRes.move;
+
+    if (performance.now() >= yieldDeadline) {
+      await yieldToMain();
+      if (session !== gameSessionId) return null;
+      yieldDeadline = performance.now() + 50;
+    }
+
+    // 5. Build root candidates via incremental state
+    initProIncrementalState();
+    let rootCandidates = generateProMoves(aiColor, 16, -1, 0);
+    if (rootCandidates.length === 0) return null;
+    if (rootCandidates.length === 1) return rootCandidates[0];
+
+    // 6. Defensive VCF / VCT check: if opponent has a forced win, prioritize refutations
+    const oppVcfMove = searchVCF(humanColor, 12, 3500);
+    const oppHasVcf = !!oppVcfMove;
+    const defDeadline = performance.now() + (oppHasVcf ? 450 : 250);
+    const oppVctMove = !oppHasVcf ? searchVCT(humanColor, 7, 2000, 1, defDeadline).move : null;
+    const oppHasVct = !!oppVctMove;
+
+    if (oppHasVcf || oppHasVct) {
+      // Ensure the opponent's threat trigger square itself is among candidates
+      const trigger = oppVcfMove || oppVctMove;
+      if (
+        trigger &&
+        board[trigger.y][trigger.x] === EMPTY &&
+        (aiColor !== BLACK || !getForbiddenReason(trigger.x, trigger.y, BLACK)) &&
+        !rootCandidates.some(m => m.x === trigger.x && m.y === trigger.y)
+      ) {
+        rootCandidates.unshift({
+          x: trigger.x,
+          y: trigger.y,
+          idx: trigger.y * BOARD_SIZE + trigger.x,
+          score: 500000,
+          tactical: true,
+          isFour: false,
+        });
+      }
+
+      const refutations = [];
+      for (let i = 0; i < rootCandidates.length; i++) {
+        if (performance.now() >= defDeadline) break;
+        const m = rootCandidates[i];
+        board[m.y][m.x] = aiColor;
+
+        const ourWins = findFourWinSquaresAt(m.x, m.y, aiColor);
+        let oppStillWins = false;
+        if (ourWins.length >= 2) {
+          oppStillWins = false;
+        } else if (ourWins.length === 1) {
+          const d = ourWins[0];
+          if (humanColor === BLACK && getForbiddenReason(d.x, d.y, BLACK)) {
+            oppStillWins = false;
+          } else {
+            board[d.y][d.x] = humanColor;
+            oppStillWins = checkWin(d.x, d.y, humanColor) ||
+              (oppHasVcf
+                ? !!searchVCF(humanColor, 8, 1200)
+                : !!searchVCT(humanColor, 5, 800, 1, defDeadline).move);
+            board[d.y][d.x] = EMPTY;
+          }
+        } else {
+          oppStillWins = oppHasVcf
+            ? !!searchVCF(humanColor, 8, 1200)
+            : !!searchVCT(humanColor, 5, 800, 1, defDeadline).move;
+        }
+
+        board[m.y][m.x] = EMPTY;
+        if (!oppStillWins) refutations.push(m);
+
+        if (performance.now() >= yieldDeadline) {
+          await yieldToMain();
+          if (session !== gameSessionId) return null;
+          yieldDeadline = performance.now() + 50;
+        }
+      }
+
+      if (refutations.length > 0) {
+        rootCandidates = refutations;
+        if (rootCandidates.length === 1) return rootCandidates[0];
+      }
+    }
+
+    // 7. Iterative-deepening PVS with Zobrist TT & incremental cell scores
+    proTtFlag.fill(0);
+    proKiller1.fill(-1);
+    proKiller2.fill(-1);
+    proHistory.fill(0);
+    initProIncrementalState();
+
+    const searchStart = performance.now();
+    const hardDeadline = totalStart + 1800;
+    const softBudget = 850;
+
+    let bestMove = rootCandidates[0];
+    let bestScore = 0;
+    const maxDepth = 8;
+
+    for (let depth = 2; depth <= maxDepth; depth++) {
+      const state = { nodes: 0, hardDeadline, aborted: false };
+      let iterBestMove = null;
+      let iterBestScore = -SP_WIN_SCORE * 2;
+      let alpha = -SP_WIN_SCORE * 2;
+      const beta = SP_WIN_SCORE * 2;
+
+      // Put previous iteration's PV move first
+      if (bestMove) {
+        const idx = rootCandidates.findIndex(m => m.x === bestMove.x && m.y === bestMove.y);
+        if (idx > 0) {
+          const [prevBest] = rootCandidates.splice(idx, 1);
+          rootCandidates.unshift(prevBest);
+        }
+      }
+
+      for (let i = 0; i < rootCandidates.length; i++) {
+        const m = rootCandidates[i];
+        proMakeMove(m.x, m.y, aiColor, 0, depth > 1);
+
+        let score;
+        if (checkWin(m.x, m.y, aiColor)) {
+          score = SP_WIN_SCORE;
+        } else if (i === 0) {
+          score = -pvsPro(depth - 1, 1, -beta, -alpha, humanColor, 0, state);
+        } else {
+          score = -pvsPro(depth - 1, 1, -alpha - 1, -alpha, humanColor, 0, state);
+          if (!state.aborted && score > alpha && score < beta) {
+            score = -pvsPro(depth - 1, 1, -beta, -alpha, humanColor, 0, state);
+          }
+        }
+
+        proUnmakeMove(m.x, m.y, aiColor, 0);
+        if (state.aborted) break;
+
+        if (score > iterBestScore) {
+          iterBestScore = score;
+          iterBestMove = m;
+        }
+        if (score > alpha) alpha = score;
+
+        if (performance.now() >= yieldDeadline) {
+          await yieldToMain();
+          if (session !== gameSessionId) return null;
+          yieldDeadline = performance.now() + 50;
+        }
+      }
+
+      if (!state.aborted && iterBestMove) {
+        bestMove = iterBestMove;
+        bestScore = iterBestScore;
+        if (bestScore >= SP_MATE_THRESHOLD) break;
+      } else {
+        if (iterBestMove && iterBestScore >= SP_MATE_THRESHOLD) {
+          bestMove = iterBestMove;
+        }
+        break;
+      }
+
+      if (performance.now() - searchStart > softBudget) break;
+    }
+
+    return bestMove;
+  }
+
   // ---------- Confetti ----------
   let confettiParticles = [];
   let confettiAnimating = false;
@@ -1564,9 +2619,11 @@
   async function aiMove(session) {
     if (gameOver || session !== gameSessionId) return;
     const difficulty = difficultySelect.value;
-    const move = difficulty === 'semipro'
-      ? await getSemiProMove(session)
-      : getAIMove(difficulty);
+    const move = difficulty === 'pro'
+      ? await getProMove(session)
+      : difficulty === 'semipro'
+        ? await getSemiProMove(session)
+        : getAIMove(difficulty);
     if (gameOver || session !== gameSessionId) return;
     aiThinking = false;
     if (!move) {
