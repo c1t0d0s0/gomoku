@@ -1,0 +1,84 @@
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Assemble site
+        run: |
+          mkdir -p _site
+          cp index.html style.css script.js _site/
+
+      - name: Embed Google Tag Manager
+        if: ${{ vars.GTM_ID != '' }}
+        env:
+          GTM_ID: ${{ vars.GTM_ID }}
+        run: |
+          python3 - <<'EOF'
+          import os, re, sys
+
+          gtm_id = os.environ["GTM_ID"].strip()
+          # Only accept a well-formed container ID so the variable can never
+          # inject arbitrary markup into the page
+          if not re.fullmatch(r"GTM-[A-Z0-9]+", gtm_id):
+              print(f"::error::vars.GTM_ID is not a valid GTM container ID: {gtm_id!r}")
+              sys.exit(1)
+
+          head_snippet = f"""<!-- Google Tag Manager -->
+          <script>(function(w,d,s,l,i){{w[l]=w[l]||[];w[l].push({{'gtm.start':
+          new Date().getTime(),event:'gtm.js'}});var f=d.getElementsByTagName(s)[0],
+          j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
+          'https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);
+          }})(window,document,'script','dataLayer','{gtm_id}');</script>
+          <!-- End Google Tag Manager -->"""
+          body_snippet = f"""<!-- Google Tag Manager (noscript) -->
+          <noscript><iframe src="https://www.googletagmanager.com/ns.html?id={gtm_id}"
+          height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
+          <!-- End Google Tag Manager (noscript) -->"""
+
+          path = "_site/index.html"
+          html = open(path, encoding="utf-8").read()
+          if html.count("<head>") != 1 or html.count("<body>") != 1:
+              print("::error::index.html must contain exactly one <head> and one <body> tag")
+              sys.exit(1)
+          html = html.replace("<head>", "<head>\n" + head_snippet, 1)
+          html = html.replace("<body>", "<body>\n" + body_snippet, 1)
+          open(path, "w", encoding="utf-8").write(html)
+          print(f"Embedded Google Tag Manager container {gtm_id}")
+          EOF
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

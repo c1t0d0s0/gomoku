@@ -86,10 +86,20 @@ python3 -m http.server 8000
 
 ---
 
+## 🌐 デプロイ (GitHub Pages)
+
+`main` ブランチに push すると、GitHub Actions のワークフロー（`.github/workflows/deploy.yml`）により GitHub Pages へデプロイされます。
+
+1. リポジトリの **Settings → Pages** で **Source** を **GitHub Actions** に設定します。
+2. （任意）Google Tag Manager を埋め込む場合は、**Settings → Secrets and variables → Actions → Variables** にリポジトリ変数 `GTM_ID`（例: `GTM-XXXXXXX`）を登録します。未設定の場合はタグなしでデプロイされます。
+
+---
+
 ## 📁 ファイル構成
 
 ```text
 .
+├── .github/workflows/deploy.yml  # GitHub Pages デプロイ用ワークフロー
 ├── index.html   # ゲーム画面のHTML構造・コントロールUI
 ├── style.css    # レイアウト、木目調ダークテーマのスタイル定義
 ├── script.js    # ゲームロジック、AI、描画、サウンド、演出、UI翻訳の実装

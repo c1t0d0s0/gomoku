@@ -86,10 +86,20 @@ Then open `http://localhost:8000` in your browser.
 
 ---
 
+## 🌐 Deployment (GitHub Pages)
+
+Pushing to the `main` branch triggers the GitHub Actions workflow (`.github/workflows/deploy.yml`), which deploys the game to GitHub Pages.
+
+1. In the repository's **Settings → Pages**, set **Source** to **GitHub Actions**.
+2. (Optional) To embed Google Tag Manager, add a repository variable named `GTM_ID` (e.g. `GTM-XXXXXXX`) under **Settings → Secrets and variables → Actions → Variables**. If the variable is not set, the site is deployed without the tag.
+
+---
+
 ## 📁 File Structure
 
 ```text
 .
+├── .github/workflows/deploy.yml  # GitHub Pages deployment workflow
 ├── index.html   # HTML structure of the game screen and control UI
 ├── style.css    # Layout and wood-grain dark theme styles
 ├── script.js    # Game logic, AI, rendering, sound, effects, and UI translations
