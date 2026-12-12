@@ -3,31 +3,31 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>五目並べ</title>
+<title data-i18n="title">五目並べ</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="game-container">
-  <h1>五目並べ</h1>
+  <h1 data-i18n="title">五目並べ</h1>
 
   <div class="controls">
-    <label for="difficulty">難易度</label>
+    <label for="difficulty" data-i18n="difficulty">難易度</label>
     <select id="difficulty">
-      <option value="easy">初級</option>
-      <option value="medium" selected>中級</option>
-      <option value="hard">上級</option>
-      <option value="semipro">セミプロ級</option>
-      <option value="pro">プロ級</option>
+      <option value="easy" data-i18n="easy">初級</option>
+      <option value="medium" selected data-i18n="medium">中級</option>
+      <option value="hard" data-i18n="hard">上級</option>
+      <option value="semipro" data-i18n="semipro">セミプロ級</option>
+      <option value="pro" data-i18n="pro">プロ級</option>
     </select>
-    <label for="playerColor">あなたの石</label>
+    <label for="playerColor" data-i18n="yourStone">あなたの石</label>
     <select id="playerColor">
-      <option value="black" selected>黒（先手）</option>
-      <option value="white">白（後手）</option>
+      <option value="black" selected data-i18n="blackFirst">黒（先手）</option>
+      <option value="white" data-i18n="whiteSecond">白（後手）</option>
     </select>
-    <button id="newGameBtn">新しいゲーム</button>
+    <button id="newGameBtn" data-i18n="newGame">新しいゲーム</button>
   </div>
 
-  <div id="status" class="status">あなたの番です（黒）</div>
+  <div id="status" class="status"></div>
 
   <div class="board-wrapper">
     <canvas id="board"></canvas>

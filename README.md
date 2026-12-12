@@ -1,102 +1,107 @@
-# 五目並べ (Gomoku)
+# Gomoku (五目並べ)
 
-ブラウザ上で手軽に遊べる、AI対戦対応の五目並べ（連珠ルール一部適用）Webアプリケーションです。  
-HTML5 Canvas と Web Audio API を活用し、リアルな打鍵音や美しい盤面描画、演出を備えています。
+**English** | [日本語](README.ja.md)
 
----
-
-## ✨ 主な特徴
-
-- **5段階のAI難易度**
-  - 初級・中級・上級・セミプロ級・プロ級から自分の実力に合わせた相手を選択可能
-- **手番（石の色）の選択**
-  - 先手（黒）または後手（白）を自由に選択可能
-- **連珠ルールの禁じ手判定 & ガイド表示**
-  - 先手（黒）の有利を補正するため、「三三」「四四」「長連」の禁じ手ルールを適用
-  - 黒番プレイ時には、盤面上の禁じ手の交点に **赤の「×」マーク** が表示され、視覚的に確認可能
-- **リッチな演出とサウンド**
-  - Web Audio API による合成音で、木と石がぶつかるリアルな着手音（カチッという音）を再現
-  - プレイヤー勝利時のファンファーレおよび紙吹雪（パーティクル）アニメーション
-- **レスポンシブ & 高DPI対応**
-  - スマートフォン、タブレット、PCの各画面サイズに対応
-  - Retinaディスプレイなどの高解像度画面でもクリアに描画
+A browser-based Gomoku (Five in a Row) web app with AI opponents, applying a subset of the Renju rules.  
+Built with HTML5 Canvas and the Web Audio API, it features realistic stone-placement sounds, a beautifully rendered board, and celebratory effects.
 
 ---
 
-## 📜 ゲームルール
+## ✨ Features
 
-1. **基本ルール**
-   - 15×15 の盤面を使用します。
-   - 常に **黒が先手**、**白が後手** です。
-   - 縦・横・斜めのいずれかの一列に自分の石を連続して **5つ** 並べたプレイヤーの勝利となります。
-2. **禁じ手（黒番のみ）**
-   - 先手（黒）の圧倒的有利を防ぐため、黒のみ以下の着手が禁止されています。
-     - **三三（さんさん）**: 一手で両端が開いた「3」を同時に2つ以上作る手
-     - **四四（よんよん）**: 一手で「4」を同時に2つ以上作る手
-     - **長連（ちょうれん）**: 6個以上の石を連続して並べる手
-   - ※ 後手（白）には禁じ手はなく、6個以上並べても勝利となります。
-   - ※ 黒番が同時に5連を完成させる手は、三三・四四の制約にかかわらず有効な勝利手となります（長連は不可）。
+- **Five AI difficulty levels**
+  - Choose an opponent that matches your skill: Easy, Medium, Hard, Semi-Pro, or Pro
+- **Choose your stone color**
+  - Play first (Black) or second (White)
+- **Renju forbidden-move detection & guide markers**
+  - To offset Black's first-move advantage, the forbidden moves "double-three", "double-four", and "overline" are enforced
+  - When playing as Black, forbidden intersections are marked on the board with a **red "×"** so you can see them at a glance
+- **Rich effects and sound**
+  - Synthesized sounds via the Web Audio API recreate the realistic "click" of a stone striking a wooden board
+  - A fanfare and confetti (particle) animation when the player wins
+- **Automatic language switching**
+  - The UI is shown in Japanese when the browser's preferred language is Japanese, and in English otherwise
+- **Responsive & high-DPI support**
+  - Works on smartphones, tablets, and PCs
+  - Crisp rendering on high-resolution displays such as Retina screens
 
 ---
 
-## 🤖 AIの難易度について
+## 📜 Rules
 
-| 難易度 | 特徴・思考アルゴリズム |
+1. **Basic rules**
+   - The game is played on a 15×15 board.
+   - **Black always moves first**, and **White moves second**.
+   - The first player to place **five** of their stones in an unbroken line—horizontally, vertically, or diagonally—wins.
+2. **Forbidden moves (Black only)**
+   - To counter Black's strong first-move advantage, the following moves are forbidden for Black only:
+     - **Double-three (三三)**: A move that simultaneously creates two or more open threes
+     - **Double-four (四四)**: A move that simultaneously creates two or more fours
+     - **Overline (長連)**: A move that creates a line of six or more consecutive stones
+   - Note: White has no forbidden moves, and a line of six or more also counts as a win for White.
+   - Note: A move by Black that completes an exact five is a valid winning move even if it also forms a double-three or double-four (an overline is still not allowed).
+
+---
+
+## 🤖 AI Difficulty Levels
+
+| Level | Characteristics / Algorithm |
 | :--- | :--- |
-| **初級 (Easy)** | 即座の勝利や相手の5連阻止は行いますが、発展途中の筋への対応が甘く、適度にミスをするため初心者でも勝ちやすい難易度です。 |
-| **中級 (Medium)** | 各交点の攻撃・防御価値を評価し、常にその時点で最もスコアの高い最善手を打ってきます。 |
-| **上級 (Hard)** | 有力な候補手に対して1手先読みを行い、相手の反撃リスクを最小限に抑える手を探索して打つ本格的なAIです。 |
-| **セミプロ級 (Semi-Pro)** | 飛び四・飛び三を含む全盤面の局面評価、四追い（VCF）の攻防探索、Zobristハッシュ置換表を用いた反復深化アルファベータ探索により数手先まで読み切る強力なAIです。 |
-| **プロ級 (Pro)** | 差分更新による高速評価、花月・浦月などの定石、四追い（VCF）＋三四追い（VCT）の完全詰み攻防探索、PVS（Principal Variation Search）・LMR・王手延長・キラー/ヒストリーヒューリスティック・大型置換表を備えた最強AIです。 |
+| **Easy** | Takes immediate wins and blocks the opponent's five, but responds loosely to developing lines and makes occasional mistakes, so beginners can win comfortably. |
+| **Medium** | Evaluates the offensive and defensive value of each intersection and always plays the highest-scoring move at that moment. |
+| **Hard** | A proper AI that looks one move ahead on promising candidates, searching for moves that minimize the risk of an opponent's counterattack. |
+| **Semi-Pro** | A strong AI that reads several moves ahead using whole-board evaluation including broken fours and broken threes, attack/defense search for continuous fours (VCF), and iterative-deepening alpha-beta search with a Zobrist-hash transposition table. |
+| **Pro** | The strongest AI, featuring fast incremental evaluation, opening patterns such as Kagetsu and Ugetsu, complete forced-win attack/defense search with VCF + VCT (Victory by Continuous Threats), PVS (Principal Variation Search), LMR, check extensions, killer/history heuristics, and a large transposition table. |
 
 ---
 
-## 🚀 プレイ方法 / 起動手順
+## 🚀 How to Play / Getting Started
 
-外部ライブラリやビルドツールは不要です。標準的なWebブラウザがあればすぐに動作します。
+No external libraries or build tools are required. It runs in any standard web browser.
 
-### 方法 1: ファイルを直接ブラウザで開く
-`index.html` をダブルクリックするか、お好みのブラウザ（Chrome, Edge, Safari, Firefoxなど）にドラッグ＆ドロップしてください。
+### Option 1: Open the file directly in a browser
+Double-click `index.html`, or drag and drop it into your favorite browser (Chrome, Edge, Safari, Firefox, etc.).
 
-### 方法 2: ローカルHTTPサーバーを起動して開く
-PythonやNode.jsがインストールされている環境では、ローカルサーバー経由で開くこともできます。
+### Option 2: Serve it with a local HTTP server
+If you have Python or Node.js installed, you can also open it via a local server.
 
 ```bash
-# Python 3 の場合
+# With Python 3
 python3 -m http.server 8000
 ```
-起動後、ブラウザで `http://localhost:8000` にアクセスしてください。
+Then open `http://localhost:8000` in your browser.
 
 ---
 
-## 🎮 操作方法
+## 🎮 Controls
 
-1. **ゲーム設定**
-   - 画面上部のセレクトボックスから **「難易度」**（初級 / 中級 / 上級 / セミプロ級 / プロ級）を選択します。
-   - **「あなたの石」**（黒・先手 / 白・後手）を選択します。
-   - **「新しいゲーム」** ボタンを押すと設定を反映してゲームが開始されます。
-2. **着手**
-   - 自分の番になったら、碁盤の交点をクリック（タップ）して石を置きます。
-3. **ステータス表示**
-   - 碁盤上部のメッセージ欄に手番や勝敗、禁じ手警告などの状況が表示されます。
+1. **Game settings**
+   - Select the **Difficulty** from the dropdown at the top of the screen: Easy / Medium / Hard / Semi-Pro / Pro.
+   - Select **Your stone**: Black (first) / White (second).
+   - Press the **New Game** button to apply the settings and start a game.
+2. **Placing stones**
+   - On your turn, click (or tap) an intersection on the board to place a stone.
+3. **Status display**
+   - The message area above the board shows whose turn it is, the game result, forbidden-move warnings, and more.
 
 ---
 
-## 📁 ファイル構成
+## 📁 File Structure
 
 ```text
 .
-├── index.html   # ゲーム画面のHTML構造・コントロールUI
-├── style.css    # レイアウト、木目調ダークテーマのスタイル定義
-├── script.js    # ゲームロジック、AI、描画、サウンド、演出の実装
-└── README.md    # 本ドキュメント
+├── index.html   # HTML structure of the game screen and control UI
+├── style.css    # Layout and wood-grain dark theme styles
+├── script.js    # Game logic, AI, rendering, sound, effects, and UI translations
+├── README.md    # This document (English)
+└── README.ja.md # Japanese documentation
 ```
 
 ---
 
-## 🛠️ 使用技術
+## 🛠️ Technologies
 
-- **HTML5** / **CSS3** (Flexbox, CSS Gradient, レスポンシブデザイン)
-- **JavaScript (Vanilla ES6+)** (フレームワーク非依存)
-- **HTML5 Canvas API** (盤面・木目・碁石・禁じ手マーク・紙吹雪の動的描画)
-- **Web Audio API** (オシレーターおよびノイズバッファを用いたサウンド合成)
+- **HTML5** / **CSS3** (Flexbox, CSS gradients, responsive design)
+- **JavaScript (Vanilla ES6+)** (no framework dependencies)
+- **HTML5 Canvas API** (dynamic rendering of the board, wood grain, stones, forbidden-move markers, and confetti)
+- **Web Audio API** (sound synthesis using oscillators and noise buffers)

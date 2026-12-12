@@ -25,8 +25,84 @@
   let padding = 0;
   let dpr = 1;
 
+  // ---------- i18n ----------
+  // Japanese for browsers whose preferred language is Japanese,
+  // English for everything else
+  const MESSAGES = {
+    ja: {
+      title: '五目並べ',
+      difficulty: '難易度',
+      easy: '初級',
+      medium: '中級',
+      hard: '上級',
+      semipro: 'セミプロ級',
+      pro: 'プロ級',
+      yourStone: 'あなたの石',
+      blackFirst: '黒（先手）',
+      whiteSecond: '白（後手）',
+      newGame: '新しいゲーム',
+      black: '黒',
+      white: '白',
+      overline: '長連',
+      doubleThree: '三三',
+      doubleFour: '四四',
+      forbidden: '禁じ手',
+      aiThinking: 'コンピュータが考えています…',
+      yourTurn: (stone) => `あなたの番です（${stone}）`,
+      youWin: 'あなたの勝ちです！おめでとうございます！',
+      aiWins: 'コンピュータの勝ちです。もう一度挑戦しましょう。',
+      draw: '引き分けです。',
+      forbiddenMove: (reason, stone) =>
+        `そこは禁じ手（${reason}）のため置けません。あなたの番です（${stone}）`,
+    },
+    en: {
+      title: 'Gomoku',
+      difficulty: 'Difficulty',
+      easy: 'Easy',
+      medium: 'Medium',
+      hard: 'Hard',
+      semipro: 'Semi-Pro',
+      pro: 'Pro',
+      yourStone: 'Your stone',
+      blackFirst: 'Black (first)',
+      whiteSecond: 'White (second)',
+      newGame: 'New Game',
+      black: 'Black',
+      white: 'White',
+      overline: 'overline',
+      doubleThree: 'double-three',
+      doubleFour: 'double-four',
+      forbidden: 'forbidden move',
+      aiThinking: 'The computer is thinking…',
+      yourTurn: (stone) => `Your turn (${stone})`,
+      youWin: 'You win! Congratulations!',
+      aiWins: 'The computer wins. Try again!',
+      draw: "It's a draw.",
+      forbiddenMove: (reason, stone) =>
+        `You can't play there: forbidden move (${reason}). Your turn (${stone})`,
+    },
+  };
+
+  function detectLang() {
+    const langs = navigator.languages && navigator.languages.length
+      ? navigator.languages
+      : [navigator.language || ''];
+    return String(langs[0]).toLowerCase().startsWith('ja') ? 'ja' : 'en';
+  }
+
+  const lang = detectLang();
+  const msg = MESSAGES[lang];
+
+  function applyTranslations() {
+    document.documentElement.lang = lang;
+    document.querySelectorAll('[data-i18n]').forEach((el) => {
+      const text = msg[el.dataset.i18n];
+      if (typeof text === 'string') el.textContent = text;
+    });
+  }
+
   function stoneLabel(color) {
-    return color === BLACK ? '黒' : '白';
+    return color === BLACK ? msg.black : msg.white;
   }
 
   // ---------- Audio ----------
@@ -402,10 +478,10 @@
 
   function forbiddenLabel(reason) {
     switch (reason) {
-      case 'overline': return '長連';
-      case 'double-three': return '三三';
-      case 'double-four': return '四四';
-      default: return '禁じ手';
+      case 'overline': return msg.overline;
+      case 'double-three': return msg.doubleThree;
+      case 'double-four': return msg.doubleFour;
+      default: return msg.forbidden;
     }
   }
 
@@ -2556,12 +2632,12 @@
     drawBoard();
 
     if (currentPlayer === aiColor) {
-      setStatus('コンピュータが考えています…');
+      setStatus(msg.aiThinking);
       aiThinking = true;
       const session = gameSessionId;
       setTimeout(() => aiMove(session), 350);
     } else {
-      setStatus(`あなたの番です（${stoneLabel(humanColor)}）`);
+      setStatus(msg.yourTurn(stoneLabel(humanColor)));
     }
   }
 
@@ -2569,17 +2645,17 @@
     gameOver = true;
     drawBoard();
     if (color === humanColor) {
-      setStatus('あなたの勝ちです！おめでとうございます！');
+      setStatus(msg.youWin);
       playFanfare();
       startConfetti();
     } else {
-      setStatus('コンピュータの勝ちです。もう一度挑戦しましょう。');
+      setStatus(msg.aiWins);
     }
   }
 
   function handleDraw() {
     gameOver = true;
-    setStatus('引き分けです。');
+    setStatus(msg.draw);
   }
 
   function placeStone(x, y, color) {
@@ -2594,7 +2670,7 @@
 
     const forbidden = getForbiddenReason(x, y, humanColor);
     if (forbidden) {
-      setStatus(`そこは禁じ手（${forbiddenLabel(forbidden)}）のため置けません。あなたの番です（${stoneLabel(humanColor)}）`);
+      setStatus(msg.forbiddenMove(forbiddenLabel(forbidden), stoneLabel(humanColor)));
       return;
     }
 
@@ -2610,7 +2686,7 @@
     }
 
     currentPlayer = aiColor;
-    setStatus('コンピュータが考えています…');
+    setStatus(msg.aiThinking);
     aiThinking = true;
     const session = gameSessionId;
     setTimeout(() => aiMove(session), 350);
@@ -2643,7 +2719,7 @@
     }
 
     currentPlayer = humanColor;
-    setStatus(`あなたの番です（${stoneLabel(humanColor)}）`);
+    setStatus(msg.yourTurn(stoneLabel(humanColor)));
   }
 
   // ---------- Event bindings ----------
@@ -2669,6 +2745,7 @@
   window.addEventListener('resize', resizeCanvases);
 
   // ---------- Init ----------
+  applyTranslations();
   board = createBoard();
   resizeCanvases();
   newGame();
